@@ -1,0 +1,207 @@
+import asyncio
+import json
+import logging
+from typing import Any, Dict, Optional
+
+import aiohttp
+
+from app.core.config import settings
+from app.core.redis_client import redis_client
+from app.services.ai_service import AIService
+from app.services.notification_service import NotificationService
+from app.services.rag_service import rag_service
+
+logger = logging.getLogger(__name__)
+
+STYLE_CYCLE = ["normal", "humorous", "detailed", "concise"]
+
+
+class TelegramPolling:
+    """Telegram Bot 轮询服务——处理Inline按钮回调"""
+
+    def __init__(self):
+        self.bot_token = settings.TELEGRAM_BOT_TOKEN
+        self.chat_id = settings.TELEGRAM_CHAT_ID
+        self.ai_service = AIService()
+        self.notification_service = NotificationService()
+        self._running = False
+        self._offset = 0
+        self._session: Optional[aiohttp.ClientSession] = None
+
+    async def start(self):
+        if not self.bot_token:
+            logger.info("Telegram未配置，跳过轮询")
+            return
+        self._session = aiohttp.ClientSession()
+        self._running = True
+        logger.info("Telegram轮询服务已启动")
+        asyncio.ensure_future(self._poll_loop())
+
+    async def stop(self):
+        self._running = False
+        if self._session:
+            await self._session.close()
+
+    async def _poll_loop(self):
+        while self._running:
+            try:
+                await self._poll_once()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning(f"Telegram轮询异常: {e}")
+                await asyncio.sleep(5)
+
+    async def _poll_once(self):
+        url = f"https://api.telegram.org/bot{self.bot_token}/getUpdates"
+        params = {
+            "offset": self._offset,
+            "timeout": 30,
+            "allowed_updates": json.dumps(["callback_query"]),
+        }
+        async with self._session.get(url, params=params, timeout=35) as resp:
+            result = await resp.json()
+            if not result.get("ok"):
+                return
+            for update in result.get("result", []):
+                self._offset = update["update_id"] + 1
+                await self._handle_update(update)
+
+    async def _handle_update(self, update: Dict[str, Any]):
+        cq = update.get("callback_query")
+        if not cq:
+            return
+        cq_id = cq["id"]
+        data = cq.get("data", "")
+        msg = cq.get("message", {})
+        chat_id = msg.get("chat", {}).get("id", self.chat_id)
+
+        try:
+            action, *args = data.split(":", 2)
+            if action == "change_style":
+                await self._handle_change_style(cq_id, chat_id, *args)
+            elif action == "open_telegraph":
+                await self._answer_callback(cq_id, "打开中...")
+            else:
+                await self._answer_callback(cq_id, "未知操作")
+        except Exception as e:
+            logger.warning(f"处理callback失败: {e}")
+            await self._answer_callback(cq_id, "处理失败")
+
+    async def _handle_change_style(self, cq_id: str, chat_id: str, sub_id: str = "", current_style: str = ""):
+        """换风格：用下一种风格重新生成并发送"""
+        await self._answer_callback(cq_id, "正在生成新风格...")
+
+        if not sub_id:
+            sub_id = (await self._get_last_sub_id()) or ""
+
+        # 获取上次历史记录并重新生成
+        history_ids = await redis_client.get_history_ids(subscription_id=sub_id, limit=1)
+        if not history_ids:
+            await self._send_message(chat_id, "没有找到历史记录，无法重新生成。")
+            return
+
+        raw = await redis_client.get_history_item(history_ids[0])
+        if not raw:
+            await self._send_message(chat_id, "历史记录读取失败。")
+            return
+
+        # 选择下一种风格
+        idx = STYLE_CYCLE.index(current_style) + 1 if current_style in STYLE_CYCLE else 0
+        if idx >= len(STYLE_CYCLE):
+            idx = 0
+        new_style = STYLE_CYCLE[idx]
+
+        # 用新风格重新生成AI摘要
+        items = raw.get("items", [])
+        source = raw.get("source", "资讯")
+        items_text = ""
+        for i, item in enumerate(items[:10]):
+            title = item.get("title", "")
+            hot = item.get("hot", "")
+            summary = item.get("summary", "")
+            items_text += f"{i+1}. {title}"
+            if hot:
+                items_text += f" [{hot}]"
+            if summary:
+                items_text += f"   背景：{summary[:120]}"
+            items_text += "\n"
+
+        context = {
+            "data": {"items": items, "source": source},
+            "subscription_name": source,
+            "ai_style": new_style,
+        }
+        ai_result = await self.ai_service.generate_notification_content(context)
+        ai_summary = ai_result.get("content", "") if ai_result.get("success") else ""
+
+        # 发送新消息
+        telegraph_url = raw.get("telegraph_url", "")
+        lines = [f"🔄 <b>{source}</b>（{new_style}风格）"]
+        if ai_summary:
+            lines.append(f"\n{ai_summary}")
+        if telegraph_url:
+            lines.append(f"\n🔗 <a href=\"{telegraph_url}\">查看全文</a>")
+        text = "\n".join(lines)
+
+        await self._send_message(chat_id, text[:4096],
+                                 sub_id=sub_id, source=source,
+                                 telegraph_url=telegraph_url,
+                                 style=new_style)
+
+    async def _send_message(self, chat_id: str, text: str, sub_id: str = "",
+                            source: str = "", telegraph_url: str = "",
+                            style: str = "normal"):
+        """发送带按钮的Telegram消息"""
+        markup = self._build_keyboard(sub_id, style, telegraph_url)
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        async with self._session.post(url, json={
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": markup,
+        }, timeout=15) as resp:
+            result = await resp.json()
+            if result.get("ok"):
+                logger.info(f"轮询发送成功 msg_id={result['result']['message_id']}")
+            else:
+                logger.warning(f"轮询发送失败: {result}")
+
+    def _build_keyboard(self, sub_id: str, style: str = "normal",
+                        telegraph_url: str = "") -> Dict:
+        """构建Inline键盘"""
+        buttons = []
+        style_row = []
+        if telegraph_url:
+            style_row.append({
+                "text": "📖 查看全文",
+                "url": telegraph_url,
+            })
+        if sub_id:
+            style_row.append({
+                "text": "🔄 换种风格",
+                "callback_data": f"change_style:{sub_id}:{style}",
+            })
+        if style_row:
+            buttons.append(style_row)
+        return {"inline_keyboard": buttons}
+
+    async def _answer_callback(self, cq_id: str, text: str = ""):
+        """回复callback query（显示提示）"""
+        url = f"https://api.telegram.org/bot{self.bot_token}/answerCallbackQuery"
+        async with self._session.post(url, json={
+            "callback_query_id": cq_id,
+            "text": text,
+            "show_alert": False,
+        }, timeout=10) as resp:
+            await resp.json()
+
+    async def _get_last_sub_id(self) -> Optional[str]:
+        """获取最近有推送的订阅ID"""
+        ids = await redis_client.get_history_ids(limit=1)
+        if ids:
+            raw = await redis_client.get_history_item(ids[0])
+            if raw:
+                return raw.get("subscription_id")
+        return None

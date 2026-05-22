@@ -1,0 +1,93 @@
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+import logging
+from contextlib import asynccontextmanager
+
+from app.api import subscriptions, webhooks, health, history, rag
+from app.core.config import settings
+from app.core.redis_client import redis_client
+from app.core.scheduler import scheduler
+from app.core.rate_limiter import RateLimitMiddleware
+from app.services.rag_service import rag_service
+
+# 配置日志
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """
+    应用生命周期管理
+    """
+    # 启动时
+    logger.info("启动AI自动化订阅助手服务...")
+    
+    # 连接Redis
+    await redis_client.connect()
+    logger.info("Redis连接成功")
+    
+    # 启动调度器
+    scheduler.start()
+    logger.info("任务调度器已启动")
+
+    # 初始化RAG索引（从Redis重建）
+    await rag_service.rebuild_from_redis()
+    
+    yield
+    
+    # 关闭时
+    logger.info("正在关闭服务...")
+    await redis_client.disconnect()
+    scheduler.shutdown()
+    logger.info("服务已关闭")
+
+# 创建FastAPI应用
+app = FastAPI(
+    title="AI自动化订阅助手",
+    description="基于FastAPI、OpenAI、Redis和Docker的自动化订阅管理系统",
+    version="1.0.0",
+    lifespan=lifespan
+)
+
+# 配置CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# 限流中间件 (在CORS之后，路由之前)
+app.add_middleware(RateLimitMiddleware, max_requests=60, window_seconds=60)
+
+# 注册路由
+app.include_router(subscriptions.router, prefix="/api/v1/subscriptions", tags=["订阅管理"])
+app.include_router(webhooks.router, prefix="/api/v1/webhooks", tags=["Webhook"])
+app.include_router(health.router, prefix="/api/v1/health", tags=["健康检查"])
+app.include_router(history.router, prefix="/api/v1/history", tags=["历史记录"])
+app.include_router(rag.router, prefix="/api/v1/rag", tags=["RAG查询"])
+
+@app.get("/")
+async def root():
+    """
+    根路径，返回服务信息
+    """
+    return {
+        "service": "AI自动化订阅助手",
+        "version": "1.0.0",
+        "docs": "/docs",
+        "redoc": "/redoc"
+    }
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(
+        "app.main:app",
+        host=settings.HOST,
+        port=settings.PORT,
+        reload=settings.DEBUG
+    )
