@@ -1,167 +1,251 @@
 # AI自动化订阅助手
 
-基于FastAPI、OpenAI、Redis和Docker的自动化订阅管理系统，实现订阅创建、状态管理、任务调度和智能通知推送。
+基于 **FastAPI + Redis + Ollama** 的自动化订阅管理系统。抓取知乎热榜等数据源，经 AI 生成个性化摘要，通过 Telegram 机器人推送，支持交互式风格切换和图片浏览。
 
 ## 功能特性
 
-- **订阅管理**：支持创建、更新、删除、查询订阅
-- **智能通知**：集成OpenAI API生成个性化通知内容
-- **任务调度**：基于Redis队列的任务调度系统
-- **Webhook支持**：支持外部Webhook通知和回调
-- **容器化部署**：完整的Docker和Docker Compose支持
-- **健康监控**：完善的健康检查和监控端点
-- **RESTful API**：标准的RESTful API设计
+### 订阅管理
+- **CRUD**：创建、查询、更新、删除订阅，支持分页和按状态/类型筛选
+- **手动触发**：通过 API 即时触发订阅处理
+- **自动调度**：APScheduler 定时扫描 Redis 队列，处理订阅和发送通知
+- **Cron 定时**：支持 cron 表达式配置定时触发
+- **重试机制**：失败自动重试（可配置最大重试次数），重试超限后标记失败
+
+### 内容处理
+- **数据源**：内置知乎热榜内容抓取
+- **AI 摘要生成**：集成 Ollama（OpenAI 兼容 API），支持 8 种风格预设：
+  - 中文：极简 / 标准 / 详细 / 幽默
+  - 英文：Concise / Normal / Detailed / Humorous
+- **自定义风格**：支持自定义 prompt 模板和 temperature
+- **语言自适应**：自动检测内容语言（中文/英文），选择对应风格模板
+- **Fallback 机制**：AI 调用失败时自动降级为模板回退
+- **Reasoning 模型兼容**：支持 deepseek-r1 / qwen3.5 等思维链模型的 thinking 字段提取
+
+### Telegram 推送
+- **消息推送**：HTML 格式富文本消息，含热度排行、AI 摘要
+- **交互按钮**：消息底部内联键盘（InlineKeyboard），按钮在当前窗口内操作：
+  - 🔄 换风格：`editMessageText` 原地更新文字和键盘，不产生新消息
+  - 🖼 查看图片：`sendMediaGroup` 回复到原消息线程，不生成独立窗口
+- **风格循环**：normal → humorous → detailed → concise → normal
+- **Telegraph 长文**：自动为每次推送创建 Telegraph 页面（含完整内容、图片、链接）
+- **轮询服务**：独立长轮询监听 callback_query，与应用同一进程运行
+
+### RAG 检索增强生成
+- **向量索引**：Ollama `nomic-embed-text` 生成 embedding，纯 Python 余弦相似度搜索（无 numpy 依赖）
+- **持久化**：embeddings 和 metadata 持久化到 Redis，重启自动恢复
+- **增量更新**：新推送到达时自动加入索引
+- **自然语言查询**：基于历史推送内容进行问答
+
+### Webhook 系统
+- **接收端**：接收外部 Webhook，按事件类型路由（创建/更新/取消/数据更新/错误）
+- **回调端**：`/callback/{id}` 端点接收回调，更新订阅状态
+- **测试端**：`/test` 端点用于联调测试
+- **状态查询**：查看 Webhook 服务健康状态
+
+### 历史记录
+- **存储**：Redis 存储完整推送历史（含 AI 摘要、item 列表、Telegraph 链接等）
+- **查询**：分页查询，支持按订阅 ID 和来源筛选
+
+### 监控与运维
+- **健康检查**：5 个端点
+  - `/health/` — 基础检查（Redis 连接、队列状态、运行时间）
+  - `/health/detailed` — 详细检查（CPU/内存/磁盘/网络/进程/Redis 信息）
+  - `/health/readiness` — Kubernetes 就绪探针
+  - `/health/liveness` — Kubernetes 存活探针
+  - `/health/metrics` — 队列指标
+- **API 限流**：60 req/min per IP（健康检查端点不限流）
+- **API 认证**：X-API-Key 头部验证
+- **结构化日志**：按模块输出，含时间戳和级别
+
+### 部署
+- **Docker Compose**：一键部署 Redis + 应用 + 可选 Grafana 监控
+- **Dockerfile**：多阶段构建，生产镜像
+- **健康检查**：Docker Compose 内置 healthcheck 配置
 
 ## 技术栈
 
-- **后端框架**：FastAPI
-- **AI集成**：OpenAI API
-- **任务队列**：Redis
-- **容器化**：Docker, Docker Compose
-- **调度器**：APScheduler
-- **监控**：Grafana（可选）
+| 层级 | 技术 |
+|------|------|
+| 框架 | FastAPI (Python 3.11+) |
+| AI | Ollama (deepseek-r1 / qwen3.5 等本地模型) |
+| 队列 | Redis 7 (Alpine) |
+| 推送 | Telegram Bot API (InlineKeyboard, sendMediaGroup, editMessageText) |
+| 调度 | APScheduler (AsyncIOScheduler) |
+| Embedding | nomic-embed-text (纯 Python 余弦相似度) |
+| 长文 | Telegraph API |
+| 容器 | Docker + Docker Compose |
+| 监控 | Grafana (可选) |
 
 ## 快速开始
 
 ### 1. 环境准备
 
 ```bash
-# 克隆项目
 git clone <repository-url>
 cd ai-subscription-assistant
-
-# 复制环境变量文件
 cp .env.example .env
-
-# 编辑.env文件，配置OpenAI API密钥等
 ```
 
-### 2. 使用Docker Compose运行
+编辑 `.env`，配置必要的环境变量：
+
+| 变量 | 说明 | 必填 |
+|------|------|------|
+| `OPENAI_API_KEY` | Ollama / OpenAI API 密钥 | 是 |
+| `OPENAI_BASE_URL` | API 端点地址 | 否（默认 `http://localhost:11434/v1/`） |
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot Token | 是（推送用） |
+| `TELEGRAM_CHAT_ID` | Telegram 目标聊天 ID | 是 |
+| `API_KEYS` | API 密钥白名单 | 推荐 |
+
+### 2. 使用 Docker Compose 运行
 
 ```bash
-# 启动所有服务
 docker-compose up -d
-
-# 查看日志
-docker-compose logs -f app
-
-# 停止服务
-docker-compose down
 ```
+
+启动后访问：
+- API 文档：http://localhost:8000/docs
+- 健康检查：http://localhost:8000/api/v1/health/
 
 ### 3. 本地开发运行
 
 ```bash
-# 安装依赖
 pip install -r requirements.txt
-
-# 启动Redis（需要先安装Redis）
-# Windows: 下载Redis并启动服务
-# Linux/Mac: brew install redis 或 apt-get install redis-server
-
-# 启动应用
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-## API文档
+### 测试
 
-启动服务后，访问以下地址查看API文档：
+```bash
+python3 -m pytest tests/ -v
+```
 
-- Swagger UI: <http://localhost:8000/docs>
-- ReDoc: <http://localhost:8000/redoc>
+所有 Redis 调用已 mock，无需启动 Redis。
 
-### 主要API端点
+## API 文档
 
-#### 订阅管理
+| 端点 | 方法 | 描述 | 认证 |
+|------|------|------|------|
+| `/api/v1/subscriptions/` | POST | 创建订阅 | 是 |
+| `/api/v1/subscriptions/` | GET | 订阅列表（分页+筛选） | 否 |
+| `/api/v1/subscriptions/{id}` | GET | 订阅详情 | 否 |
+| `/api/v1/subscriptions/{id}` | PUT | 更新订阅 | 是 |
+| `/api/v1/subscriptions/{id}` | DELETE | 删除订阅 | 是 |
+| `/api/v1/subscriptions/{id}/trigger` | POST | 手动触发订阅 | 是 |
+| `/api/v1/subscriptions/{id}/retry` | POST | 重试订阅 | 是 |
+| `/api/v1/subscriptions/{id}/status` | GET | 订阅状态 | 否 |
+| `/api/v1/webhooks/receive` | POST | 接收外部 Webhook | 否 |
+| `/api/v1/webhooks/test` | POST | 测试 Webhook | 否 |
+| `/api/v1/webhooks/status` | GET | Webhook 服务状态 | 否 |
+| `/api/v1/webhooks/callback/{id}` | POST | 回调接收 | 否 |
+| `/api/v1/history/` | GET | 历史推送记录（分页） | 否 |
+| `/api/v1/history/{id}` | GET | 历史详情 | 否 |
+| `/api/v1/rag/query` | POST | RAG 自然语言查询 | 否 |
+| `/api/v1/rag/rebuild` | POST | 重建 RAG 索引 | 否 |
+| `/api/v1/rag/status` | GET | RAG 索引状态 | 否 |
+| `/api/v1/health/` | GET | 基础健康检查 | 否 |
+| `/api/v1/health/detailed` | GET | 详细健康检查 | 否 |
+| `/api/v1/health/readiness` | GET | 就绪探针 | 否 |
+| `/api/v1/health/liveness` | GET | 存活探针 | 否 |
+| `/api/v1/health/metrics` | GET | 应用指标 | 否 |
 
-- `POST /api/v1/subscriptions/` - 创建订阅
-- `GET /api/v1/subscriptions/` - 获取订阅列表
-- `GET /api/v1/subscriptions/{id}` - 获取订阅详情
-- `PUT /api/v1/subscriptions/{id}` - 更新订阅
-- `DELETE /api/v1/subscriptions/{id}` - 删除订阅
-- `POST /api/v1/subscriptions/{id}/trigger` - 手动触发订阅
-- `POST /api/v1/subscriptions/{id}/retry` - 重试订阅
+所有 `/api/v1/health/` 端点不限流。
 
-#### Webhook
+## 架构
 
-- `POST /api/v1/webhooks/receive` - 接收外部Webhook
-- `POST /api/v1/webhooks/test` - 测试Webhook
-- `GET /api/v1/webhooks/status` - Webhook服务状态
+```
+┌──────────────┐     ┌──────────────┐     ┌──────────────┐
+│  FastAPI App │────▶│  Redis 7     │────▶│  Ollama      │
+│  (uvicorn)   │     │  - queue     │     │  - chat      │
+│              │     │  - history   │     │  - embedding  │
+│  Scheduler   │     │  - embeddings │     └──────────────┘
+│  (APScheduler)│     │  - status     │
+│              │     └──────────────┘
+│  Polling     │           │
+│  (Telegram)  │           │
+└──────┬───────┘           │
+       │                   ▼
+       │           ┌──────────────┐
+       └──────────▶│  Telegram    │
+                   │  Bot API     │
+                   └──────────────┘
+```
 
-#### 健康检查
+### 数据流
 
-- `GET /api/v1/health/` - 基础健康检查
-- `GET /api/v1/health/detailed` - 详细健康检查
-- `GET /api/v1/health/readiness` - Kubernetes就绪探针
-- `GET /api/v1/health/liveness` - Kubernetes存活探针
-- `GET /api/v1/health/metrics` - 应用指标
+```
+触发订阅 → Redis subscription_queue
+  → APScheduler 定时扫描 → 抓取知乎热榜
+  → AI 生成摘要（指定风格）→ 创建 Telegraph 长文
+  → Redis notification_queue
+  → 推送到 Telegram（文字+键盘按钮）
+  → 存储历史记录 + 更新 RAG 索引
+```
+
+## 配置说明
+
+完整配置变量见 `.env.example`：
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `APP_NAME` | AI自动化订阅助手 | |
+| `DEBUG` | true | 调试模式 |
+| `HOST` | 0.0.0.0 | 监听地址 |
+| `PORT` | 8000 | 监听端口 |
+| `OPENAI_API_KEY` | — | Ollama/OpenAI API 密钥 |
+| `OPENAI_BASE_URL` | http://localhost:11434/v1/ | Ollama 端点 |
+| `OPENAI_MODEL` | deepseek-r1:14b | 模型名称 |
+| `OPENAI_MAX_TOKENS` | 500 | 最大生成 Token |
+| `OPENAI_TEMPERATURE` | 0.7 | 默认温度 |
+| `REDIS_HOST` | localhost | |
+| `REDIS_PORT` | 6379 | Docker 映射 6380 |
+| `REDIS_DB` | 0 | |
+| `SCHEDULER_INTERVAL_MINUTES` | 5 | 调度间隔（分钟） |
+| `MAX_RETRY_COUNT` | 3 | 最大重试 |
+| `TELEGRAM_BOT_TOKEN` | — | Telegram Bot Token |
+| `TELEGRAM_CHAT_ID` | — | 目标聊天 ID |
+| `WEBHOOK_TIMEOUT` | 10 | Webhook 超时（秒） |
+| `API_KEY_HEADER` | X-API-Key | API Key 头部 |
+| `API_KEYS` | [] | 密钥白名单 |
 
 ## 项目结构
 
 ```
 ai-subscription-assistant/
-├── app/                    # 应用代码
-│   ├── api/               # API路由
-│   │   ├── __init__.py
-│   │   ├── subscriptions.py
-│   │   ├── webhooks.py
-│   │   └── health.py
-│   ├── core/              # 核心模块
-│   │   ├── __init__.py
-│   │   ├── config.py      # 配置管理
-│   │   ├── redis_client.py # Redis客户端
-│   │   └── scheduler.py   # 任务调度器
-│   ├── models/            # 数据模型
-│   │   ├── __init__.py
-│   │   └── subscription.py
-│   ├── schemas/           # Pydantic模式
-│   │   ├── __init__.py
-│   │   └── subscription.py
-│   ├── services/          # 业务服务
-│   │   ├── __init__.py
-│   │   ├── subscription_service.py
-│   │   ├── notification_service.py
-│   │   └── ai_service.py
-│   ├── utils/             # 工具函数
-│   │   └── __init__.py
-│   └── main.py            # 应用入口
-├── tests/                 # 测试代码
-├── scripts/               # 脚本文件
-├── docs/                  # 文档
-├── config/                # 配置文件
-├── logs/                  # 日志目录
-├── data/                  # 数据目录
-├── requirements.txt       # Python依赖
-├── Dockerfile            # Docker构建文件
-├── docker-compose.yml    # Docker Compose配置
-├── .env.example          # 环境变量示例
-└── README.md             # 项目说明
+├── app/
+│   ├── api/                    # API 路由
+│   │   ├── subscriptions.py    # 订阅 CRUD + 触发/重试
+│   │   ├── webhooks.py         # Webhook 接收/回调/测试
+│   │   ├── health.py           # 健康检查 (5 端点)
+│   │   ├── history.py          # 历史推送记录
+│   │   ├── rag.py              # RAG 查询/重建/状态
+│   │   └── auth.py             # API 认证
+│   ├── core/
+│   │   ├── config.py           # 配置（Pydantic Settings）
+│   │   ├── redis_client.py     # Redis 客户端封装
+│   │   ├── scheduler.py        # APScheduler 调度器
+│   │   └── rate_limiter.py     # API 限流中间件
+│   ├── models/
+│   │   └── subscription.py     # 订阅数据模型
+│   ├── schemas/
+│   │   ├── subscription.py     # Pydantic 请求/响应模型
+│   │   ├── history.py          # 历史记录模型
+│   │   └── rag.py              # RAG 查询模型
+│   ├── services/
+│   │   ├── subscription_service.py  # 订阅处理 + 内容抓取
+│   │   ├── notification_service.py  # 通知发送 (Telegram/Webhook)
+│   │   ├── ai_service.py            # AI 生成 + 8 风格预设
+│   │   ├── telegram_polling.py      # Telegram 交互轮询
+│   │   └── rag_service.py           # RAG 向量检索
+│   └── main.py                 # 应用入口 + lifespan
+├── tests/
+│   ├── test_subscriptions.py   # 订阅 CRUD + Webhook + 健康检查测试
+│   └── test_display.py         # 推送显示 + 按钮交互测试
+├── docker-compose.yml          # 完整部署编排
+├── Dockerfile                  # 多阶段构建
+├── .env.example                # 环境变量模板
+├── requirements.txt            # Python 依赖
+└── config/                     # 配置文件
 ```
-
-## 配置说明
-
-### 环境变量
-
-| 变量名 | 说明 | 默认值 |
-|--------|------|--------|
-| `OPENAI_API_KEY` | OpenAI API密钥 | 必填 |
-| `REDIS_HOST` | Redis主机地址 | localhost |
-| `REDIS_PORT` | Redis端口 | 6379 |
-| `REDIS_PASSWORD` | Redis密码 | 空 |
-| `DEBUG` | 调试模式 | true |
-| `HOST` | 服务监听地址 | 0.0.0.0 |
-| `PORT` | 服务监听端口 | 8000 |
-
-### 订阅类型
-
-系统支持以下订阅类型：
-
-1. **news** - 新闻订阅
-2. **weather** - 天气订阅
-3. **stock** - 股票订阅
-4. **reminder** - 提醒订阅
-5. **monitoring** - 监控订阅
-6. **custom** - 自定义订阅
 
 ## 使用示例
 
@@ -170,161 +254,70 @@ ai-subscription-assistant/
 ```bash
 curl -X POST "http://localhost:8000/api/v1/subscriptions/" \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: your_api_key_here" \
   -d '{
-    "name": "每日新闻订阅",
-    "description": "获取每日最新新闻",
+    "name": "每日科技热点",
     "type": "news",
-    "config": {
-      "keywords": ["科技", "AI"],
-      "frequency": "daily"
-    },
-    "webhook_url": "https://your-webhook-url.com/notify"
+    "config": {"source": "zhihu_hotlist"},
+    "notification_method": "telegram",
+    "ai_style": "normal"
   }'
 ```
 
-### 触发订阅
+### 手动触发
 
 ```bash
-curl -X POST "http://localhost:8000/api/v1/subscriptions/{id}/trigger"
+curl -X POST "http://localhost:8000/api/v1/subscriptions/{id}/trigger" \
+  -H "X-API-Key: your_api_key_here"
 ```
 
-### 发送测试Webhook
+### Telegram 交互
+
+收到推送后，消息底部有两个按钮：
+
+- **🔄 换风格** — 原地切换 AI 摘要风格（normal → humorous → detailed → concise → normal）
+- **🖼 查看图片** — 在消息线程下加载图片相册
+
+### RAG 查询历史
 
 ```bash
-curl -X POST "http://localhost:8000/api/v1/webhooks/test" \
+curl -X POST "http://localhost:8000/api/v1/rag/query" \
   -H "Content-Type: application/json" \
-  -d '{
-    "subscription_id": "test-id",
-    "event_type": "test_event",
-    "data": {"message": "测试消息"}
-  }'
+  -d '{"question": "最近科技圈有什么大新闻？"}'
 ```
 
-## 监控与运维
+## 已知限制
 
-### 健康检查
+- `app.worker` 模块已声明但未实现（docker-compose 声明的 worker 服务不可用）
+- 仅内置知乎热榜数据源
+- 通知方式仅 Telegram 和 Webhook 已实现（Email/SMS/WebSocket 为接口预留）
+- 无 CI/CD 配置
+- 无 `pyproject.toml` / `setup.cfg` / `Makefile`
 
-```bash
-# 基础健康检查
-curl http://localhost:8000/api/v1/health/
+## 订阅类型
 
-# 详细系统信息
-curl http://localhost:8000/api/v1/health/detailed
-```
-
-### 日志查看
-
-```bash
-# Docker Compose日志
-docker-compose logs -f app
-
-# 查看特定服务日志
-docker-compose logs app
-```
-
-### 性能监控
-
-项目集成了Grafana监控（可选），启动后访问：
-
-- Grafana: <http://localhost:3000>
-- 用户名: admin
-- 密码: admin
+| 类型 | 说明 | 实现状态 |
+|------|------|---------|
+| `news` | 新闻订阅（知乎热榜） | 已实现 |
+| `weather` | 天气订阅 | 接口预留 |
+| `stock` | 股票订阅 | 接口预留 |
+| `reminder` | 提醒订阅 | 接口预留 |
+| `monitoring` | 监控订阅 | 接口预留 |
+| `custom` | 自定义订阅 | 接口预留 |
 
 ## 开发指南
 
-### 添加新的订阅类型
+### 添加新的数据源
 
-1. 在 `app/models/subscription.py` 中添加新的枚举值
-2. 在 `app/services/subscription_service.py` 中添加处理逻辑
-3. 在 `app/schemas/subscription.py` 中更新Pydantic模式
+1. 在 `SubscriptionService` 中添加新的 `_process_xxx_subscription()` 方法
+2. 在 `process_subscription()` 的路由分支中注册新的类型
 
-### 扩展通知方式
+### 添加新的 AI 风格
 
-1. 在 `app/models/subscription.py` 中添加新的通知方式枚举
-2. 在 `app/services/notification_service.py` 中实现新的通知方法
+1. 在 `ai_service.py` 的 `STYLE_PRESETS` 中添加新条目（含 `prompt`、`temperature`、`max_tokens`）
+2. 支持中文和英文双语风格
 
-### 测试
+### 添加新的通知方式
 
-```bash
-# 运行测试
-pytest tests/
-
-# 运行特定测试
-pytest tests/test_subscriptions.py
-```
-
-## 部署说明
-
-### Docker部署
-
-```bash
-# 构建镜像
-docker build -t ai-subscription-assistant .
-
-# 运行容器
-docker run -d \
-  -p 8000:8000 \
-  --name ai-subscription \
-  --env-file .env \
-  ai-subscription-assistant
-```
-
-### Kubernetes部署
-
-参考 `kubernetes/` 目录下的配置文件（待补充）。
-
-## 故障排除
-
-### 常见问题
-
-1. **Redis连接失败**
-   - 检查Redis服务是否运行
-   - 验证环境变量配置
-   - 检查防火墙设置
-
-2. **OpenAI API调用失败**
-   - 验证API密钥是否正确
-   - 检查网络连接
-   - 确认API配额是否充足
-
-3. **Webhook发送失败**
-   - 检查目标URL是否可达
-   - 验证网络配置
-   - 查看日志获取详细错误信息
-
-### 日志查看
-
-日志文件位于 `logs/` 目录，按日期分割：
-
-- `app.log` - 应用日志
-- `error.log` - 错误日志
-- `access.log` - 访问日志
-
-## 贡献指南
-
-1. Fork项目
-2. 创建功能分支 (`git checkout -b feature/AmazingFeature`)
-3. 提交更改 (`git commit -m 'Add some AmazingFeature'`)
-4. 推送到分支 (`git push origin feature/AmazingFeature`)
-5. 创建Pull Request
-
-## 许可证
-
-本项目采用MIT许可证，详见LICENSE文件。
-
-## 联系方式
-
-如有问题或建议，请通过以下方式联系：
-
-- 提交Issue
-- 发送邮件至：<your-email@example.com>
-
-## 更新日志
-
-### v1.0.0 (2024-01-01)
-
-- 初始版本发布
-- 实现基础订阅管理功能
-- 集成OpenAI API
-- 添加Docker支持
-- 完善API文档
+1. 在 `NotificationMethod` 枚举中添加新类型
+2. 在 `NotificationService.send_notification()` 中添加对应的 `_send_xxx_notification()` 方法
