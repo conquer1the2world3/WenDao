@@ -41,7 +41,7 @@ class Scheduler:
         # 添加通知发送任务
         self.scheduler.add_job(
             self.send_notifications,
-            IntervalTrigger(minutes=1),  # 每分钟检查一次通知队列
+            IntervalTrigger(minutes=settings.SCHEDULER_INTERVAL_MINUTES),
             id="send_notifications",
             name="发送通知",
             replace_existing=True
@@ -196,7 +196,7 @@ class Scheduler:
                     
                 await self.process_notification(notification_data)
                 
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             logger.error(f"发送通知时发生错误: {e}")
     
     async def process_notification(self, notification_data: Dict[str, Any]):
@@ -216,7 +216,7 @@ class Scheduler:
                 logger.error(f"通知发送失败: {subscription_id} - {result.get('error')}")
                 # 可以在这里实现通知重试逻辑
                 
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             logger.error(f"处理通知 {subscription_id} 时发生错误: {e}")
     
     async def monitor_queues(self):

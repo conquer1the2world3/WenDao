@@ -1,4 +1,5 @@
 from pydantic_settings import BaseSettings
+from pydantic import Field
 from typing import Optional
 import os
 
@@ -28,7 +29,7 @@ class Settings(BaseSettings):
     REDIS_NOTIFICATION_QUEUE: str = "notification_queue"
     
     # 任务调度配置
-    SCHEDULER_INTERVAL_MINUTES: int = 5  # 检查订阅状态的间隔（分钟）
+    SCHEDULER_INTERVAL_MINUTES: float = 5  # 检查订阅状态的间隔（分钟）
     MAX_RETRY_COUNT: int = 3  # 最大重试次数
     
     # Webhook配置
@@ -38,6 +39,11 @@ class Settings(BaseSettings):
     # Telegram配置
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
+
+    # 代理配置（用于 aiohttp 外部 API 调用）
+    PROXY_URL: Optional[str] = Field(
+        default_factory=lambda: os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
+    )
 
     # 安全配置
     API_KEY_HEADER: str = "X-API-Key"
