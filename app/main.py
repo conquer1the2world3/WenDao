@@ -9,6 +9,7 @@ from app.core.redis_client import redis_client
 from app.core.scheduler import scheduler
 from app.core.rate_limiter import RateLimitMiddleware
 from app.services.rag_service import rag_service
+from app.services.telegram_polling import TelegramPolling
 
 # 配置日志
 logging.basicConfig(
@@ -36,10 +37,17 @@ async def lifespan(app: FastAPI):
     # 初始化RAG索引（从Redis重建）
     await rag_service.rebuild_from_redis()
     
+    # 启动 Telegram 轮询服务
+    telegram_polling = TelegramPolling()
+    await telegram_polling.start()
+    logger.info("Telegram 轮询服务已启动")
+    
     yield
     
     # 关闭时
     logger.info("正在关闭服务...")
+    await telegram_polling.stop()
+    logger.info("Telegram 轮询服务已停止")
     await redis_client.disconnect()
     scheduler.shutdown()
     logger.info("服务已关闭")

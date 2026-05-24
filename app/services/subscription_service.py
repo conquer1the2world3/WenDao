@@ -113,16 +113,16 @@ class SubscriptionService:
         """处理新闻订阅（知乎热榜）"""
         result = await self.content_fetcher.fetch_zhihu_hotlist(limit=20)
         if result.get("success"):
-            items = result.get("items", [])
-            top10 = [f"{i+1}. {item['title']}" for i, item in enumerate(items[:10])]
+            items = result.get("items", [])[:10]
+            display_list = [f"{i+1}. {item['title']}" for i, item in enumerate(items)]
             return {
                 "success": True,
                 "needs_notification": True,
                 "data": {
                     "source": "知乎热榜",
-                    "total": result["count"],
-                    "items": items[:10],
-                    "summary": "\n".join(top10),
+                    "total": len(items),
+                    "items": items,
+                    "summary": "\n".join(display_list),
                 }
             }
         # 回退：返回错误信息，让重试机制处理
