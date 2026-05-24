@@ -21,11 +21,12 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "• 所有引用的标题必须直接来自上面数据列表，不得编造\n"
             "• 如果列表中没有内容，直接输出「暂无数据」\n"
             "• 总字数不超过100字\n"
-            "• 直接输出结果，不要多余的开场白或解释\n\n"
+            "• 直接输出结果，不要多余的开场白或解释\n"
+            "• 请使用纯文本格式，不要使用Markdown标记语法\n\n"
             "{data_str}"
         ),
         "temperature": 0.3,
-        "max_tokens": 300,
+        "max_tokens": 600,
     },
     "normal": {
         "prompt": (
@@ -48,11 +49,12 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "• 所有引用的标题必须直接来自上面数据列表，不得编造\n"
             "• 简评必须结合数据中的热度值和内容摘要撰写\n"
             "• 不要编造任何事实或背景信息\n"
+            "• 请使用纯文本格式，不要使用Markdown标记语法\n"
             "• 总字数不超过300字\n\n"
             "{data_str}"
         ),
         "temperature": 0.4,
-        "max_tokens": 500,
+        "max_tokens": 800,
     },
     "detailed": {
         "prompt": (
@@ -81,11 +83,12 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "• 所有引用的标题必须直接来自上面数据列表，不得编造\n"
             "• 背景/分析/影响必须基于数据中的摘要和标题推断，不要编造不在数据中的事实\n"
             "• 每条深度解读不少于60字\n"
+            "• 请使用纯文本格式，不要使用Markdown标记语法\n"
             "• 总字数不超过800字\n\n"
             "{data_str}"
         ),
         "temperature": 0.5,
-        "max_tokens": 1000,
+        "max_tokens": 1400,
     },
     "humorous": {
         "prompt": (
@@ -111,11 +114,12 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "• 所有引用的标题必须直接来自上面数据列表，不得编造\n"
             "• 点评要基于实际的内容，但可以用戏谑的角度\n"
             "• 不要过于刻薄或低俗\n"
+            "• 请使用纯文本格式，不要使用Markdown标记语法\n"
             "• 总字数不超过400字\n\n"
             "{data_str}"
         ),
         "temperature": 0.7,
-        "max_tokens": 600,
+        "max_tokens": 1200,
     },
     "en_concise": {
         "prompt": (
@@ -130,11 +134,12 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "• ALL quoted titles MUST come from the data below. Do NOT fabricate.\n"
             "• If the list is empty, output \"No data\"\n"
             "• Keep under 100 words total\n"
+            "• Use plain text only. Do NOT use any Markdown formatting.\n"
             "• Output directly, no preamble\n\n"
             "{data_str}"
         ),
         "temperature": 0.3,
-        "max_tokens": 300,
+        "max_tokens": 600,
     },
     "en_normal": {
         "prompt": (
@@ -156,6 +161,7 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "Strict rules:\n"
             "• ALL quoted titles MUST come from the data below. Do NOT fabricate.\n"
             "• Comments must reference actual heat values and summaries\n"
+            "• Use plain text only. Do NOT use any Markdown formatting.\n"
             "• Keep under 300 words total\n\n"
             "{data_str}"
         ),
@@ -187,11 +193,12 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "• ALL quoted titles MUST come from the data below. Do NOT fabricate.\n"
             "• Background/analysis/impact must be inferred from the actual data, not fabricated\n"
             "• Each deep dive entry: minimum 3 sentences\n"
+            "• Use plain text only. Do NOT use any Markdown formatting.\n"
             "• Keep under 800 words total\n\n"
             "{data_str}"
         ),
         "temperature": 0.5,
-        "max_tokens": 1000,
+        "max_tokens": 1200,
     },
     "en_humorous": {
         "prompt": (
@@ -216,11 +223,12 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "Strict rules:\n"
             "• ALL quoted titles MUST come from the data below. Do NOT fabricate.\n"
             "• Humor is fine but don't make up facts\n"
+            "• Use plain text only. Do NOT use any Markdown formatting.\n"
             "• Keep under 400 words total\n\n"
             "{data_str}"
         ),
         "temperature": 0.7,
-        "max_tokens": 600,
+        "max_tokens": 1200,
     },
 }
 
@@ -236,6 +244,21 @@ def detect_language(items: list) -> str:
     cjk = sum(1 for c in text if '\u4e00' <= c <= '\u9fff' or '\u3000' <= c <= '\u303f')
     ratio = cjk / max(len(text), 1)
     return "zh" if ratio > 0.1 else "en"
+
+
+def _strip_markdown(text: str) -> str:
+    import re
+    # Remove fenced code blocks (```...```)
+    text = re.sub(r'```[\s\S]*?```', '', text)
+    # Remove inline code (`...`)
+    text = re.sub(r'`([^`]+)`', r'\1', text)
+    # Remove bold (**...**)
+    text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)
+    # Remove italic (*...*) but avoid eating asterisks used as bullets
+    text = re.sub(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)', r'\1', text)
+    # Remove leading # heading markers
+    text = re.sub(r'^#{1,6}\s+', '', text, flags=re.MULTILINE)
+    return text
 
 
 class AIService:
@@ -310,6 +333,7 @@ class AIService:
 
             result = await self.call_openai_api(prompt, max_tokens, temperature)
             content = (result.get("content") or "").strip()
+            content = _strip_markdown(content)
             if result.get("success") and content:
                 return {
                     "success": True,
