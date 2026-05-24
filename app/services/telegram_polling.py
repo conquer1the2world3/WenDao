@@ -35,6 +35,7 @@ class TelegramPolling:
         self._session = aiohttp.ClientSession()
         self._running = True
         logger.info("Telegram轮询服务已启动")
+        asyncio.ensure_future(self._register_commands())
         asyncio.ensure_future(self._poll_loop())
 
     async def stop(self):
@@ -325,6 +326,32 @@ class TelegramPolling:
             headers[settings.API_KEY_HEADER] = api_key
         async with self._session.request(method, url, json=body, headers=headers, timeout=30, proxy=settings.PROXY_URL) as resp:
             return await resp.json()
+
+    async def _register_commands(self):
+        """注册 Bot 命令菜单（输入 / 时自动弹出）"""
+        try:
+            commands = [
+                {"command": "list",     "description": "列出所有订阅"},
+                {"command": "trigger",  "description": "触发订阅  /trigger <id>"},
+                {"command": "status",   "description": "订阅详情  /status <id>"},
+                {"command": "delete",   "description": "删除订阅  /delete <id>"},
+                {"command": "retry",    "description": "重试订阅  /retry <id>"},
+                {"command": "health",   "description": "服务状态"},
+                {"command": "history",  "description": "最近推送记录"},
+                {"command": "rag",      "description": "查询历史  /rag <问题>"},
+                {"command": "subscribe","description": "创建订阅  /subscribe <名称>"},
+                {"command": "help",     "description": "所有命令说明"},
+            ]
+            url = f"https://api.telegram.org/bot{self.bot_token}/setMyCommands"
+            async with self._session.post(url, json={"commands": commands},
+                                          timeout=10, proxy=settings.PROXY_URL) as resp:
+                result = await resp.json()
+                if result.get("ok"):
+                    logger.info("Telegram Bot 命令菜单注册成功")
+                else:
+                    logger.warning(f"Telegram 命令注册失败: {result}")
+        except Exception as e:
+            logger.warning(f"Telegram 命令注册异常: {e}")
 
     async def _send_text(self, chat_id: int, text: str):
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
