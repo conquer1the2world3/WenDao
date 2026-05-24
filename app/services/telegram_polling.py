@@ -1,7 +1,7 @@
 import asyncio
 import json
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import aiohttp
 
@@ -80,8 +80,8 @@ class TelegramPolling:
             action, *args = data.split(":", 2)
             if action == "change_style":
                 await self._handle_change_style(cq_id, chat_id, *args)
-            elif action == "open_telegraph":
-                await self._answer_callback(cq_id, "打开中...")
+            elif action == "show_images":
+                await self._handle_show_images(cq_id, chat_id, *args)
             else:
                 await self._answer_callback(cq_id, "未知操作")
         except Exception as e:
@@ -135,13 +135,12 @@ class TelegramPolling:
         ai_result = await self.ai_service.generate_notification_content(context)
         ai_summary = ai_result.get("content", "") if ai_result.get("success") else ""
 
-        # 发送新消息
         telegraph_url = raw.get("telegraph_url", "")
-        lines = [f"🔄 <b>{source}</b>（{new_style}风格）"]
+        lines = [f"\U0001f504 <b>{source}</b>（{new_style}风格）"]
         if ai_summary:
             lines.append(f"\n{ai_summary}")
         if telegraph_url:
-            lines.append(f"\n🔗 <a href=\"{telegraph_url}\">查看全文</a>")
+            lines.append(f"\n\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
         text = "\n".join(lines)
 
         await self._send_message(chat_id, text[:4096],
@@ -149,11 +148,69 @@ class TelegramPolling:
                                  telegraph_url=telegraph_url,
                                  style=new_style)
 
+    async def _handle_show_images(self, cq_id: str, chat_id: str, sub_id: str = ""):
+        await self._answer_callback(cq_id, "\u6b63\u5728\u52a0\u8f7d\u56fe\u7247...")
+
+        if not sub_id:
+            sub_id = (await self._get_last_sub_id()) or ""
+
+        history_ids = await redis_client.get_history_ids(subscription_id=sub_id, limit=1)
+        if not history_ids:
+            await self._answer_callback(cq_id, "\u672a\u627e\u5230\u5386\u53f2\u8bb0\u5f55")
+            await self._send_message(chat_id, "\u6ca1\u6709\u627e\u5230\u5386\u53f2\u8bb0\u5f55\u3002")
+            return
+
+        raw = await redis_client.get_history_item(history_ids[0])
+        if not raw:
+            await self._answer_callback(cq_id, "\u8bfb\u53d6\u5931\u8d25")
+            return
+
+        items = raw.get("items", [])
+        media: List[Dict] = []
+        for i, item in enumerate(items):
+            image = item.get("image", "")
+            if not image:
+                continue
+            title = item.get("title", "")
+            hot = item.get("hot", "")
+            url = item.get("url", "")
+            caption = f"<b>{i+1}. {title[:100]}</b>"
+            if hot:
+                caption += f"\n<code>{hot}</code>"
+            if url:
+                caption += f"\n<a href=\"{url}\">\u67e5\u770b\u8be6\u60c5</a>"
+            media.append({
+                "type": "photo",
+                "media": image,
+                "caption": caption[:1024],
+                "parse_mode": "HTML",
+            })
+            if len(media) >= 10:
+                break
+
+        if not media:
+            await self._send_message(chat_id, "\u6682\u65e0\u56fe\u7247\u53ef\u663e\u793a")
+            return
+
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMediaGroup"
+        try:
+            async with self._session.post(url, json={"chat_id": chat_id, "media": media}, timeout=30) as resp:
+                result = await resp.json()
+                if result.get("ok"):
+                    logger.info(f"\u76f8\u518c\u7ec4\u53d1\u9001\u6210\u529f msg_id={result['result'][0]['message_id']}: {sub_id}")
+                    await self._answer_callback(cq_id, f"\u5df2\u53d1\u9001 {len(media)} \u5f20\u56fe\u7247")
+                else:
+                    logger.error(f"\u76f8\u518c\u7ec4\u53d1\u9001\u5931\u8d25 {sub_id}: {result}")
+                    await self._answer_callback(cq_id, "\u53d1\u9001\u5931\u8d25")
+        except Exception as e:
+            logger.error(f"\u76f8\u518c\u7ec4\u8bf7\u6c42\u5931\u8d25: {e}")
+            await self._answer_callback(cq_id, "\u53d1\u9001\u5931\u8d25")
+
     async def _send_message(self, chat_id: str, text: str, sub_id: str = "",
                             source: str = "", telegraph_url: str = "",
                             style: str = "normal"):
         """发送带按钮的Telegram消息"""
-        markup = self._build_keyboard(sub_id, style, telegraph_url)
+        markup = self._build_keyboard(sub_id, style)
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         async with self._session.post(url, json={
             "chat_id": chat_id,
@@ -168,23 +225,14 @@ class TelegramPolling:
             else:
                 logger.warning(f"轮询发送失败: {result}")
 
-    def _build_keyboard(self, sub_id: str, style: str = "normal",
-                        telegraph_url: str = "") -> Dict:
+    def _build_keyboard(self, sub_id: str, style: str = "normal") -> Dict:
         """构建Inline键盘"""
         buttons = []
-        style_row = []
-        if telegraph_url:
-            style_row.append({
-                "text": "📖 查看全文",
-                "url": telegraph_url,
-            })
         if sub_id:
-            style_row.append({
-                "text": "🔄 换种风格",
-                "callback_data": f"change_style:{sub_id}:{style}",
-            })
-        if style_row:
-            buttons.append(style_row)
+            buttons.append([
+                {"text": "🔄 换风格", "callback_data": f"change_style:{sub_id}:{style}"},
+                {"text": "🖼 查看图片", "callback_data": f"show_images:{sub_id}"},
+            ])
         return {"inline_keyboard": buttons}
 
     async def _answer_callback(self, cq_id: str, text: str = ""):

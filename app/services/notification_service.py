@@ -31,7 +31,7 @@ class NotificationService:
             else:
                 logger.warning(f"未知的通知类型: {notification_type}")
                 return {"success": False, "error": f"未知的通知类型: {notification_type}"}
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             logger.error(f"发送通知失败: {e}")
             return {"success": False, "error": f"发送通知失败: {str(e)}"}
 
@@ -64,37 +64,39 @@ class NotificationService:
         if not bot_token or not chat_id:
             return {"success": False, "error": "Telegram未配置"}
 
-        sub_data = data.get("data", {})
-        ai_summary = sub_data.get("ai_summary", "")
-        source = sub_data.get("source", "\u77e5\u4e4e\u70ed\u699c")
-        total = sub_data.get("total", 0)
-        items = sub_data.get("items", [])
-        sub_id = data.get("subscription_id", "")
+        try:
+            sub_data = data.get("data", {})
+            ai_summary = sub_data.get("ai_summary", "")
+            source = sub_data.get("source", "\u77e5\u4e4e\u70ed\u699c")
+            total = sub_data.get("total", 0)
+            items = sub_data.get("items", [])
+            sub_id = data.get("subscription_id", "")
 
-        if not items:
-            result = await self._call_telegram_api(
-                {"chat_id": chat_id, "text": "\u6682\u65e0\u6570\u636e", "parse_mode": "HTML"},
-                bot_token, sub_id,
-            )
-            return {**result, "message_ids": [result.get("message_id")] if result.get("success") else [], "telegraph_url": None}
+            if not items:
+                result = await self._call_telegram_api(
+                    {"chat_id": chat_id, "text": "\u6682\u65e0\u6570\u636e", "parse_mode": "HTML"},
+                    bot_token, sub_id,
+                )
+                return {**result, "message_ids": [result.get("message_id")] if result.get("success") else [], "telegraph_url": None}
 
-        telegram_style = data.get("ai_style", "normal")
-        telegraph_url = await self._create_telegraph_page(items, source, ai_summary)
+            telegram_style = data.get("ai_style", "normal")
+            telegraph_url = await self._create_telegraph_page(items, source, ai_summary)
 
-        result1 = await self._send_summary_text(chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url, telegram_style)
-        result2 = await self._send_media_group(chat_id, bot_token, sub_id, items)
+            result1 = await self._send_summary_text(chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url, telegram_style)
 
-        ok = (result1.get("success") or False) and (result2.get("success") or False)
-        msg_ids = []
-        if result1.get("message_id"):
-            msg_ids.append(result1["message_id"])
-        return {
-            "success": ok,
-            "text_result": result1,
-            "media_result": result2,
-            "message_ids": msg_ids,
-            "telegraph_url": telegraph_url,
-        }
+            ok = result1.get("success") or False
+            msg_ids = []
+            if result1.get("message_id"):
+                msg_ids.append(result1["message_id"])
+            return {
+                "success": ok,
+                "text_result": result1,
+                "message_ids": msg_ids,
+                "telegraph_url": telegraph_url,
+            }
+        except (Exception, asyncio.CancelledError) as e:
+            logger.warning(f"Telegram\u901a\u77e5\u53d1\u9001\u5f02\u5e38: {e}")
+            return {"success": False, "error": f"Telegram\u901a\u77e5\u53d1\u9001\u5931\u8d25: {str(e)}", "message_ids": [], "telegraph_url": None}
 
     async def _send_summary_text(self, chat_id: str, bot_token: str, sub_id: str, source: str, total: int, ai_summary: str, telegraph_url: str, style: str = "normal") -> dict:
         lines = [f"\U0001f4ec <b>{source}</b>"]
@@ -104,7 +106,7 @@ class NotificationService:
         if telegraph_url:
             lines.append(f"\n\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
         text = "\n".join(lines)
-        markup = self._build_inline_keyboard(sub_id, style, telegraph_url)
+        markup = self._build_inline_keyboard(sub_id, style)
         return await self._call_telegram_api(
             {"chat_id": chat_id, "text": text[:4096], "parse_mode": "HTML", "disable_web_page_preview": True, "reply_markup": markup},
             bot_token, sub_id,
@@ -150,28 +152,30 @@ class NotificationService:
             logger.error(f"Telegram\u76f8\u518c\u7ec4\u8bf7\u6c42\u5931\u8d25: {e}")
             return {"success": False, "error": str(e)}
 
-    def _build_inline_keyboard(self, sub_id: str, style: str = "normal", telegraph_url: str = "") -> dict:
+    def _build_inline_keyboard(self, sub_id: str, style: str = "normal") -> dict:
         buttons = []
-        style_row = []
-        if telegraph_url:
-            style_row.append({"text": "\U0001f4d6 \u67e5\u770b\u5168\u6587", "url": telegraph_url})
         if sub_id:
-            style_row.append({"text": "\U0001f504 \u6362\u79cd\u98ce\u683c", "callback_data": f"change_style:{sub_id}:{style}"})
-        if style_row:
-            buttons.append(style_row)
+            buttons.append([
+                {"text": "\U0001f504 \u6362\u98ce\u683c", "callback_data": f"change_style:{sub_id}:{style}"},
+                {"text": "\U0001f5bc \u67e5\u770b\u56fe\u7247", "callback_data": f"show_images:{sub_id}"},
+            ])
         return {"inline_keyboard": buttons}
 
     async def _call_telegram_api(self, payload: dict, bot_token: str, sub_id: str = "") -> dict:
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=payload, timeout=15) as resp:
-                result = await resp.json()
-                if result.get("ok"):
-                    msg_id = result["result"]["message_id"]
-                    logger.info(f"Telegram\u53d1\u9001\u6210\u529f msg_id={msg_id}: {sub_id}")
-                    return {"success": True, "message_id": msg_id}
-                logger.error(f"Telegram\u53d1\u9001\u5931\u8d25 {sub_id}: {result}")
-                return {"success": False, "error": str(result)}
+        try:
+            url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json=payload, timeout=15) as resp:
+                    result = await resp.json()
+                    if result.get("ok"):
+                        msg_id = result["result"]["message_id"]
+                        logger.info(f"Telegram\u53d1\u9001\u6210\u529f msg_id={msg_id}: {sub_id}")
+                        return {"success": True, "message_id": msg_id}
+                    logger.error(f"Telegram\u53d1\u9001\u5931\u8d25 {sub_id}: {result}")
+                    return {"success": False, "error": str(result)}
+        except (Exception, asyncio.CancelledError) as e:
+            logger.warning(f"Telegram API\u8bf7\u6c42\u5f02\u5e38: {e}")
+            return {"success": False, "error": str(e)}
 
     async def _create_telegraph_page(self, items: list, source: str, ai_summary: str = "") -> str:
         try:
@@ -238,7 +242,7 @@ class NotificationService:
                     return page_url
                 logger.warning(f"Telegraph\u521b\u5efa\u5931\u8d25: {page}")
                 return ""
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             logger.warning(f"Telegraph\u5f02\u5e38: {e}")
             return ""
 

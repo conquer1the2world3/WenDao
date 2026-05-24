@@ -10,12 +10,18 @@ logger = logging.getLogger(__name__)
 STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
     "concise": {
         "prompt": (
-            "你是一个智能新闻助手。根据以下新闻数据生成一份极简热点速览。\n"
-            "格式要求：\n"
-            "📌 一句话概括（10字以内）\n"
-            "🔥 最热：标题（热度）\n"
-            "💡 再看：标题（热度）\n"
-            "直接输出，不要多余文字。\n\n"
+            "你是一个新闻摘要助手。以下是由AI自动抓取的知乎热榜话题列表。\n"
+            "请通读所有话题，然后生成一份极简速览，格式严格如下：\n"
+            "\n"
+            "📌 一句话趋势：用一句话概括今天的热点整体走向（15字内）\n"
+            "🔥 最热：「标题」（热度值）—— 直接引用列表中热度最高的话题\n"
+            "👀 再看：「标题」（热度值）—— 引用另一个值得关注的话题\n"
+            "\n"
+            "严格约束：\n"
+            "• 所有引用的标题必须直接来自上面数据列表，不得编造\n"
+            "• 如果列表中没有内容，直接输出「暂无数据」\n"
+            "• 总字数不超过100字\n"
+            "• 直接输出结果，不要多余的开场白或解释\n\n"
             "{data_str}"
         ),
         "temperature": 0.3,
@@ -23,51 +29,108 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "normal": {
         "prompt": (
-            "你是一个智能新闻助手。根据以下新闻数据生成今日热点速览。\n"
-            "要求：\n"
-            "1. 一句整体概括（15字以内）\n"
-            "2. 最热门话题简评\n"
-            "3. 值得关注的话题\n"
-            "语言自然，有条理。\n\n"
+            "你是一个新闻简报助手。以下是由AI自动抓取的知乎热榜话题列表，包含标题、热度值和摘要。\n"
+            "请通读所有话题，按照以下格式生成一份日报简报：\n"
+            "\n"
+            "📋 今日概览：用2-3句话总结今天的热点趋势。涵盖主要话题方向和热度分布，直接参考标题和热度值。\n"
+            "\n"
+            "📊 热度排行（Top 3）：\n"
+            "1. 「标题」— 热度值\n"
+            "   简评：结合热度值和摘要写一句话点评\n"
+            "2. 「标题」— 热度值\n"
+            "   简评：结合热度值和摘要写一句话点评\n"
+            "3. 「标题」— 热度值\n"
+            "   简评：结合热度值和摘要写一句话点评\n"
+            "\n"
+            "💡 一句话点评：对整个热点局势的简短看法\n"
+            "\n"
+            "严格约束：\n"
+            "• 所有引用的标题必须直接来自上面数据列表，不得编造\n"
+            "• 简评必须结合数据中的热度值和内容摘要撰写\n"
+            "• 不要编造任何事实或背景信息\n"
+            "• 总字数不超过300字\n\n"
             "{data_str}"
         ),
-        "temperature": 0.7,
+        "temperature": 0.4,
         "max_tokens": 500,
     },
     "detailed": {
         "prompt": (
-            "你是一个深度新闻分析师。根据以下数据生成详细的热点分析。\n"
-            "要求：\n"
-            "1. 今日热点整体趋势\n"
-            "2. Top 3 话题的深度解读（含背景和影响）\n"
-            "3. 其他值得关注的话题\n"
-            "每点不少于30字，信息量丰富。\n\n"
+            "你是一个深度新闻分析助手。以下是由AI自动抓取的知乎热榜话题列表，包含标题、热度值、摘要和链接。\n"
+            "请通读所有话题，按照以下要求生成一份深度分析：\n"
+            "\n"
+            "📈 趋势概览：用一段话（100字左右）分析今日热点的整体分布趋势。提到主要涉及的领域、话题之间的关联性。\n"
+            "\n"
+            "🔍 Top 3 深度解读：\n"
+            "\n"
+            "1. 「标题」\n"
+            "   热度：热度值\n"
+            "   背景：基于摘要简要说明这是什么话题\n"
+            "   分析：为什么这个话题会火？反映了什么趋势？\n"
+            "   影响：这个话题可能带来什么后续影响？\n"
+            "\n"
+            "2. 「标题」\n"
+            "   同上格式\n"
+            "\n"
+            "3. 「标题」\n"
+            "   同上格式\n"
+            "\n"
+            "📌 其他关注：用1-3条一句话列出其他值得留意的话题\n"
+            "\n"
+            "严格约束：\n"
+            "• 所有引用的标题必须直接来自上面数据列表，不得编造\n"
+            "• 背景/分析/影响必须基于数据中的摘要和标题推断，不要编造不在数据中的事实\n"
+            "• 每条深度解读不少于60字\n"
+            "• 总字数不超过800字\n\n"
             "{data_str}"
         ),
-        "temperature": 0.8,
+        "temperature": 0.5,
         "max_tokens": 1000,
     },
     "humorous": {
         "prompt": (
-            "你是一个幽默的新闻评论员。用风趣的语言总结以下热点。\n"
-            "要求：\n"
-            "1. 一句犀利的整体吐槽\n"
-            "2. 最热话题的精辟点评\n"
-            "3. 值得关注的话题的趣味解读\n"
-            "语言生动有趣，适当使用网络用语。\n\n"
+            "你是一个幽默的新闻评论员。以下是由AI自动抓取的知乎热榜话题列表。\n"
+            "请通读所有话题，用风趣的语言写一段热点吐槽：\n"
+            "\n"
+            "😏 今日槽点：一句犀利的整体吐槽（30字内）\n"
+            "\n"
+            "🔥 热评时间：\n"
+            "\n"
+            "1. 「标题」（热度值）\n"
+            "   趣味点评：一句角度清奇的调侃或犀利点评\n"
+            "\n"
+            "2. 「标题」（热度值）\n"
+            "   趣味点评：同上\n"
+            "\n"
+            "3. 「标题」（热度值）\n"
+            "   趣味点评：同上\n"
+            "\n"
+            "👀 顺便一提：用一句话轻松带过其他话题\n"
+            "\n"
+            "严格约束：\n"
+            "• 所有引用的标题必须直接来自上面数据列表，不得编造\n"
+            "• 点评要基于实际的内容，但可以用戏谑的角度\n"
+            "• 不要过于刻薄或低俗\n"
+            "• 总字数不超过400字\n\n"
             "{data_str}"
         ),
-        "temperature": 0.9,
+        "temperature": 0.7,
         "max_tokens": 600,
     },
     "en_concise": {
         "prompt": (
-            "You are a smart news assistant. Generate a minimal quick-scan of today's headlines.\n"
-            "Format:\n"
-            "📌 One-line summary (under 10 words)\n"
-            "🔥 Hottest: title (heat)\n"
-            "💡 Also watch: title (heat)\n"
-            "Output directly, no extra text.\n\n"
+            "You are a news summary assistant. Below is a list of today's hot topics from Zhihu Hot List, fetched by AI.\n"
+            "Read through all topics and generate a minimal quick-scan:\n"
+            "\n"
+            "📌 Trend in one line: Summarize today's hot trend in one sentence (under 15 words)\n"
+            "🔥 Hottest: \"Title\" (heat value) — Directly quote the hottest topic from the data\n"
+            "👀 Also watch: \"Title\" (heat value) — Another topic worth watching\n"
+            "\n"
+            "Strict rules:\n"
+            "• ALL quoted titles MUST come from the data below. Do NOT fabricate.\n"
+            "• If the list is empty, output \"No data\"\n"
+            "• Keep under 100 words total\n"
+            "• Output directly, no preamble\n\n"
             "{data_str}"
         ),
         "temperature": 0.3,
@@ -75,41 +138,88 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
     },
     "en_normal": {
         "prompt": (
-            "You are a smart news assistant. Generate a concise daily briefing from the data below.\n"
-            "Requirements:\n"
-            "1. One overall summary sentence\n"
-            "2. Brief comment on the hottest topic\n"
-            "3. Other topics worth watching\n"
-            "Natural language, well-structured.\n\n"
+            "You are a daily briefing assistant. Below is today's hot topics list from Zhihu Hot List, including titles, heat values, and summaries.\n"
+            "Read through all topics and generate a daily briefing in this format:\n"
+            "\n"
+            "📋 Today's Overview: 2-3 sentences describing today's hot trends. Mention key domains and heat distribution.\n"
+            "\n"
+            "📊 Top 3 Ranking:\n"
+            "1. \"Title\" — Heat value\n"
+            "   Comment: One-sentence take based on heat value and summary\n"
+            "2. \"Title\" — Heat value\n"
+            "   Comment: One-sentence take based on heat value and summary\n"
+            "3. \"Title\" — Heat value\n"
+            "   Comment: One-sentence take based on heat value and summary\n"
+            "\n"
+            "💡 Bottom line: A brief take on today's topic landscape\n"
+            "\n"
+            "Strict rules:\n"
+            "• ALL quoted titles MUST come from the data below. Do NOT fabricate.\n"
+            "• Comments must reference actual heat values and summaries\n"
+            "• Keep under 300 words total\n\n"
             "{data_str}"
         ),
-        "temperature": 0.7,
+        "temperature": 0.4,
         "max_tokens": 500,
     },
     "en_detailed": {
         "prompt": (
-            "You are a deep news analyst. Generate a detailed analysis from the data below.\n"
-            "Requirements:\n"
-            "1. Overall trend of today's hot topics\n"
-            "2. Deep dive into top 3 topics (background and impact)\n"
-            "3. Other notable topics\n"
-            "Each point at least 3 sentences. Rich in information.\n\n"
+            "You are a deep news analysis assistant. Below is today's hot topics list from Zhihu Hot List, with titles, heat values, summaries, and links.\n"
+            "Read through all topics and generate a detailed analysis:\n"
+            "\n"
+            "📈 Trend Overview: One paragraph (~100 words) analyzing today's overall hot topic distribution. Mention key domains and connections between topics.\n"
+            "\n"
+            "🔍 Top 3 Deep Dive:\n"
+            "\n"
+            "1. \"Title\"\n"
+            "   Heat: value\n"
+            "   Background: What is this topic about? (based on summary)\n"
+            "   Analysis: Why is this trending? What trend does it reflect?\n"
+            "   Impact: What follow-up impact might this have?\n"
+            "\n"
+            "2. \"Title\" (same format)\n"
+            "\n"
+            "3. \"Title\" (same format)\n"
+            "\n"
+            "📌 Also Notable: 1-3 one-liners on other topics worth watching\n"
+            "\n"
+            "Strict rules:\n"
+            "• ALL quoted titles MUST come from the data below. Do NOT fabricate.\n"
+            "• Background/analysis/impact must be inferred from the actual data, not fabricated\n"
+            "• Each deep dive entry: minimum 3 sentences\n"
+            "• Keep under 800 words total\n\n"
             "{data_str}"
         ),
-        "temperature": 0.8,
+        "temperature": 0.5,
         "max_tokens": 1000,
     },
     "en_humorous": {
         "prompt": (
-            "You are a witty news commentator. Summarize today's hot topics with humor.\n"
-            "Requirements:\n"
-            "1. One sharp overall roast\n"
-            "2. Savage点评 on the hottest topic\n"
-            "3. Fun take on other notable topics\n"
-            "Lively, funny, use internet slang appropriately.\n\n"
+            "You are a witty news commentator. Below is today's hot topics list from Zhihu Hot List.\n"
+            "Read through all topics and write a humorous roast:\n"
+            "\n"
+            "😏 Today's Roast: One sharp overall roast (under 30 words)\n"
+            "\n"
+            "🔥 Hot Takes:\n"
+            "\n"
+            "1. \"Title\" (Heat value)\n"
+            "   Funny take: A clever or sarcastic comment\n"
+            "\n"
+            "2. \"Title\" (Heat value)\n"
+            "   Funny take: Same style\n"
+            "\n"
+            "3. \"Title\" (Heat value)\n"
+            "   Funny take: Same style\n"
+            "\n"
+            "👀 By the way: One-liner about other topics\n"
+            "\n"
+            "Strict rules:\n"
+            "• ALL quoted titles MUST come from the data below. Do NOT fabricate.\n"
+            "• Humor is fine but don't make up facts\n"
+            "• Keep under 400 words total\n\n"
             "{data_str}"
         ),
-        "temperature": 0.9,
+        "temperature": 0.7,
         "max_tokens": 600,
     },
 }
@@ -252,17 +362,8 @@ class AIService:
 
             content = (response.choices[0].message.content or "").strip()
             if not content:
-                msg = response.choices[0].message
-                reasoning = getattr(msg, "reasoning", None) or ""
-                if reasoning:
-                    import re
-                    sentences = re.split(r'(?<=[。！？\n])\s*', reasoning)
-                    answer_sentences = [s for s in sentences if len(s) > 4 and s.strip()]
-                    if answer_sentences:
-                        extracted = answer_sentences[-1].strip()
-                        content = re.sub(r'^[Tt]hus\s*\.?\s*', '', extracted).strip()
-
-            if not content:
+                # For reasoning models (like qwen3.5 via Ollama) that output thinking in
+                # reasoning field and leave content empty, skip extraction and use generate API
                 fallback = await self._call_ollama_generate(prompt, max_tokens)
                 if fallback.get("success"):
                     return fallback
@@ -307,6 +408,19 @@ class AIService:
             if content:
                 logger.info("使用ollama原生API生成成功")
                 return {"success": True, "content": content}
+
+            # Reasoning models (qwen3.5) output answer in thinking field
+            thinking = (data.get("thinking") or "").strip()
+            if thinking:
+                import re
+                sentences = re.split(r'(?<=[。！？\n])\s*', thinking)
+                answer_sentences = [s for s in sentences if len(s) > 4 and s.strip()]
+                if answer_sentences:
+                    extracted = answer_sentences[-1].strip()
+                    content = re.sub(r'^[Tt]hus\s*[,.]?\s*', '', extracted).strip()
+                    if content:
+                        logger.info("从thinking字段提取内容成功")
+                        return {"success": True, "content": content}
             return {"success": False, "error": "ollama API返回空内容"}
         except Exception as e:
             logger.warning(f"ollama原生API回退失败: {e}")
