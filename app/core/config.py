@@ -45,6 +45,9 @@ class Settings(BaseSettings):
         default_factory=lambda: os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
     )
 
+    # Telegram Bot 命令 → 本地 API 调用
+    API_BASE_URL: str = "http://localhost:8000"
+
     # 安全配置
     API_KEY_HEADER: str = "X-API-Key"
     API_KEYS: list = []  # 允许的API密钥列表

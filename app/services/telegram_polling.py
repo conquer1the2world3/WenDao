@@ -57,7 +57,7 @@ class TelegramPolling:
         params = {
             "offset": self._offset,
             "timeout": 30,
-            "allowed_updates": json.dumps(["callback_query"]),
+            "allowed_updates": json.dumps(["callback_query", "message"]),
         }
         async with self._session.get(url, params=params, timeout=35, proxy=settings.PROXY_URL) as resp:
             result = await resp.json()
@@ -68,6 +68,12 @@ class TelegramPolling:
                 await self._handle_update(update)
 
     async def _handle_update(self, update: Dict[str, Any]):
+        msg = update.get("message")
+        if msg and msg.get("text", "").startswith("/"):
+            chat_id = msg.get("chat", {}).get("id", self.chat_id)
+            await self._handle_command(chat_id, msg["text"])
+            return
+
         cq = update.get("callback_query")
         if not cq:
             return
@@ -137,12 +143,26 @@ class TelegramPolling:
         ai_summary = ai_result.get("content", "") if ai_result.get("success") else ""
 
         telegraph_url = raw.get("telegraph_url", "")
-        lines = [f"\U0001f504 <b>{source}</b>（{new_style}风格）"]
+        header = f"\U0001f504 <b>{source}</b>（{new_style}风格）"
+        footer = f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>" if telegraph_url else ""
+        lines = [header]
         if ai_summary:
             lines.append(f"\n{ai_summary}")
-        if telegraph_url:
-            lines.append(f"\n\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
+        if footer:
+            lines.append(f"\n{footer}")
         text = "\n".join(lines)
+
+        if len(text) > 4096:
+            overhead = len(header) + len(footer) + 2
+            max_summary_len = 4096 - overhead - 10
+            if max_summary_len > 50:
+                ai_summary = ai_summary[:max_summary_len]
+                lines = [header, f"\n{ai_summary}"]
+                if footer:
+                    lines.append(f"\n{footer}")
+                text = "\n".join(lines)
+            else:
+                text = text[:4096]
 
         markup = self._build_keyboard(sub_id, new_style)
         url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
@@ -269,3 +289,192 @@ class TelegramPolling:
             if raw:
                 return raw.get("subscription_id")
         return None
+
+    # ------------------------------------------------------------------ #
+    #  Telegram slash command handlers
+    # ------------------------------------------------------------------ #
+
+    async def _handle_command(self, chat_id: int, raw: str):
+        parts = raw.strip().split()
+        cmd = parts[0].lower()
+        args = parts[1:]
+
+        handlers = {
+            "/help":     self._cmd_help,
+            "/list":     self._cmd_list,
+            "/status":   self._cmd_status,
+            "/trigger":  self._cmd_trigger,
+            "/delete":   self._cmd_delete,
+            "/retry":    self._cmd_retry,
+            "/history":  self._cmd_history,
+            "/rag":      self._cmd_rag,
+            "/health":   self._cmd_health,
+            "/subscribe": self._cmd_subscribe,
+        }
+        handler = handlers.get(cmd)
+        if handler:
+            await handler(chat_id, args)
+        else:
+            await self._send_text(chat_id, f"未知命令: {cmd}\n/help 查看所有命令")
+
+    async def _call_api(self, method: str, path: str, body: dict = None) -> dict:
+        api_key = settings.API_KEYS[0] if settings.API_KEYS else ""
+        url = f"{settings.API_BASE_URL}{path}"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers[settings.API_KEY_HEADER] = api_key
+        async with self._session.request(method, url, json=body, headers=headers, timeout=30, proxy=settings.PROXY_URL) as resp:
+            return await resp.json()
+
+    async def _send_text(self, chat_id: int, text: str):
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        async with self._session.post(url, json={
+            "chat_id": chat_id, "text": text, "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }, timeout=15, proxy=settings.PROXY_URL) as resp:
+            await resp.json()
+
+    async def _cmd_help(self, chat_id: int, args: list):
+        lines = [
+            "<b>\u53ef\u7528\u547d\u4ee4\uff1a</b>",
+            "",
+            "/list \u2014 \u5217\u51fa\u6240\u6709\u8ba2\u9605",
+            "/status &lt;id&gt; \u2014 \u8ba2\u9605\u8be6\u60c5",
+            "/trigger &lt;id&gt; \u2014 \u89e6\u53d1\u8ba2\u9605",
+            "/delete &lt;id&gt; \u2014 \u5220\u9664\u8ba2\u9605",
+            "/retry &lt;id&gt; \u2014 \u91cd\u8bd5\u8ba2\u9605",
+            "/history \u2014 \u6700\u8fd1\u63a8\u9001\u8bb0\u5f55",
+            "/rag &lt;\u95ee\u9898&gt; \u2014 \u67e5\u8be2\u5386\u53f2\u5185\u5bb9",
+            "/health \u2014 \u670d\u52a1\u72b6\u6001",
+            "/subscribe &lt;\u540d\u79f0&gt; \u2014 \u521b\u5efa\u8ba2\u9605",
+            "/help \u2014 \u6b64\u5e2e\u52a9",
+        ]
+        await self._send_text(chat_id, "\n".join(lines))
+
+    async def _cmd_list(self, chat_id: int, args: list):
+        data = await self._call_api("GET", "/api/v1/subscriptions/")
+        items = data.get("items", [])
+        if not items:
+            await self._send_text(chat_id, "\u6682\u65e0\u8ba2\u9605\u3002")
+            return
+        lines = [f"<b>\u8ba2\u9605\u5217\u8868</b> (共 {data['total']} \u6761)\n"]
+        for s in items:
+            sid = s["id"][:8]
+            name = s["name"]
+            style = s.get("ai_style", "normal")
+            status = s.get("status", "unknown")
+            lines.append(f"\u2022 <b>{name}</b> [{sid}] {style} | {status}")
+        await self._send_text(chat_id, "\n".join(lines))
+
+    async def _cmd_status(self, chat_id: int, args: list):
+        if not args:
+            await self._send_text(chat_id, "\u7528\u6cd5\uff1a/status &lt;\u8ba2\u9605ID&gt;")
+            return
+        data = await self._call_api("GET", f"/api/v1/subscriptions/{args[0]}")
+        if "detail" in data:
+            await self._send_text(chat_id, f"\u8ba2\u9605\u4e0d\u5b58\u5728: {data['detail']}")
+            return
+        lines = [
+            f"<b>{data.get('name', '')}</b>",
+            f"ID: {data['id']}",
+            f"Status: {data.get('status', '?')}",
+            f"Type: {data.get('type', '?')}",
+            f"Style: {data.get('ai_style', 'normal')}",
+            f"Retry: {data.get('retry_count', 0)}/{data.get('max_retries', 3)}",
+            f"Created: {data.get('created_at', '')[:10]}",
+        ]
+        await self._send_text(chat_id, "\n".join(lines))
+
+    async def _cmd_trigger(self, chat_id: int, args: list):
+        if not args:
+            await self._send_text(chat_id, "\u7528\u6cd5\uff1a/trigger &lt;\u8ba2\u9605ID&gt;")
+            return
+        data = await self._call_api("POST", f"/api/v1/subscriptions/{args[0]}/trigger")
+        msg = data.get("message") or data.get("detail", "\u89e6\u53d1\u5931\u8d25")
+        await self._send_text(chat_id, f"{msg}")
+
+    async def _cmd_delete(self, chat_id: int, args: list):
+        if not args:
+            await self._send_text(chat_id, "\u7528\u6cd5\uff1a/delete &lt;\u8ba2\u9605ID&gt;")
+            return
+        data = await self._call_api("DELETE", f"/api/v1/subscriptions/{args[0]}")
+        if "detail" in data:
+            await self._send_text(chat_id, f"\u5220\u9664\u5931\u8d25: {data['detail']}")
+        else:
+            await self._send_text(chat_id, f"\u5df2\u5220\u9664: {args[0][:8]}")
+
+    async def _cmd_retry(self, chat_id: int, args: list):
+        if not args:
+            await self._send_text(chat_id, "\u7528\u6cd5\uff1a/retry &lt;\u8ba2\u9605ID&gt;")
+            return
+        data = await self._call_api("POST", f"/api/v1/subscriptions/{args[0]}/retry")
+        msg = data.get("message") or data.get("detail", "\u91cd\u8bd5\u5931\u8d25")
+        await self._send_text(chat_id, f"{msg}")
+
+    async def _cmd_history(self, chat_id: int, args: list):
+        data = await self._call_api("GET", "/api/v1/history/?page_size=10")
+        items = data.get("items", [])
+        if not items:
+            await self._send_text(chat_id, "\u6682\u65e0\u63a8\u9001\u8bb0\u5f55\u3002")
+            return
+        lines = [f"<b>\u6700\u8fd1\u63a8\u9001</b> (共 {data['total']} \u6761)\n"]
+        for h in items:
+            source = h.get("source", "?")
+            date = h.get("created_at", "")[:16]
+            sid = h.get("subscription_id", "")[:8]
+            ai = h.get("ai_summary", "")[:60]
+            lines.append(f"\u2022 [{date}] <b>{source}</b> [{sid}]")
+            if ai:
+                lines.append(f"  {ai}...")
+        await self._send_text(chat_id, "\n".join(lines))
+
+    async def _cmd_rag(self, chat_id: int, args: list):
+        if not args:
+            await self._send_text(chat_id, "\u7528\u6cd5\uff1a/rag &lt;\u95ee\u9898&gt;\n\u4f8b\u5982\uff1a/rag \u6628\u5929\u79d1\u6280\u5708\u6709\u4ec0\u4e48\u5927\u65b0\u95fb")
+            return
+        question = " ".join(args)
+        data = await self._call_api("POST", "/api/v1/rag/query", {"question": question, "top_k": 3})
+        answer = data.get("answer", "\u67e5\u8be2\u5931\u8d25")
+        sources = data.get("sources", [])
+        lines = [f"<b>RAG \u67e5\u8be2\u7ed3\u679c</b>\n", answer]
+        if sources:
+            lines.append(f"\n\u6765\u6e90: {', '.join(s['source'] for s in sources)}")
+            lines.append(f"Token: {data.get('tokens_used', 0)}")
+        await self._send_text(chat_id, "\n".join(lines))
+
+    async def _cmd_health(self, chat_id: int, args: list):
+        data = await self._call_api("GET", "/api/v1/health/")
+        status = data.get("status", "unknown")
+        redis_ok = data.get("redis_connected", False)
+        queues = data.get("queue_status", {})
+        uptime = data.get("uptime", 0)
+        hours = int(uptime // 3600)
+        minutes = int((uptime % 3600) // 60)
+        lines = [
+            f"<b>\u670d\u52a1\u72b6\u6001</b>",
+            f"\u72b6\u6001: {status}",
+            f"Redis: {'✅' if redis_ok else '❌'}",
+            f"\u8ba2\u9605\u961f\u5217: {queues.get('subscription_queue', 0)}",
+            f"\u901a\u77e5\u961f\u5217: {queues.get('notification_queue', 0)}",
+            f"\u8fd0\u884c\u65f6\u95f4: {hours}h{minutes}m",
+        ]
+        await self._send_text(chat_id, "\n".join(lines))
+
+    async def _cmd_subscribe(self, chat_id: int, args: list):
+        if not args:
+            await self._send_text(chat_id, "\u7528\u6cd5\uff1a/subscribe &lt;\u540d\u79f0&gt;\n\u521b\u5efa\u4e00\u4e2a news \u7c7b\u578b\u7684\u8ba2\u9605\uff0c\u9ed8\u8ba4\u4f7f\u7528 Telegram \u901a\u77e5\u3002")
+            return
+        name = " ".join(args)
+        body = {
+            "name": name,
+            "type": "news",
+            "config": {"source": "zhihu_hotlist"},
+            "notification_method": "telegram",
+            "ai_style": "normal",
+        }
+        data = await self._call_api("POST", "/api/v1/subscriptions/", body)
+        if "detail" in data:
+            await self._send_text(chat_id, f"\u521b\u5efa\u5931\u8d25: {data['detail']}")
+        else:
+            sid = data.get("id", "")[:8]
+            await self._send_text(chat_id, f"\u5df2\u521b\u5efa: <b>{name}</b>\nID: {sid}\n\n/\u89e6\u53d1 {sid} \u6765\u6d4b\u8bd5")
