@@ -59,7 +59,7 @@ class TelegramPolling:
             "timeout": 30,
             "allowed_updates": json.dumps(["callback_query"]),
         }
-        async with self._session.get(url, params=params, timeout=35) as resp:
+        async with self._session.get(url, params=params, timeout=35, proxy=settings.PROXY_URL) as resp:
             result = await resp.json()
             if not result.get("ok"):
                 return
@@ -75,21 +75,22 @@ class TelegramPolling:
         data = cq.get("data", "")
         msg = cq.get("message", {})
         chat_id = msg.get("chat", {}).get("id", self.chat_id)
+        message_id = msg.get("message_id")
 
         try:
             action, *args = data.split(":", 2)
             if action == "change_style":
-                await self._handle_change_style(cq_id, chat_id, *args)
+                await self._handle_change_style(cq_id, chat_id, message_id, *args)
             elif action == "show_images":
-                await self._handle_show_images(cq_id, chat_id, *args)
+                await self._handle_show_images(cq_id, chat_id, message_id, *args)
             else:
                 await self._answer_callback(cq_id, "未知操作")
         except Exception as e:
             logger.warning(f"处理callback失败: {e}")
             await self._answer_callback(cq_id, "处理失败")
 
-    async def _handle_change_style(self, cq_id: str, chat_id: str, sub_id: str = "", current_style: str = ""):
-        """换风格：用下一种风格重新生成并发送"""
+    async def _handle_change_style(self, cq_id: str, chat_id: str, message_id: int, sub_id: str = "", current_style: str = ""):
+        """换风格：用下一种风格重新生成并编辑当前消息"""
         await self._answer_callback(cq_id, "正在生成新风格...")
 
         if not sub_id:
@@ -143,12 +144,23 @@ class TelegramPolling:
             lines.append(f"\n\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
         text = "\n".join(lines)
 
-        await self._send_message(chat_id, text[:4096],
-                                 sub_id=sub_id, source=source,
-                                 telegraph_url=telegraph_url,
-                                 style=new_style)
+        markup = self._build_keyboard(sub_id, new_style)
+        url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
+        async with self._session.post(url, json={
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text[:4096],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": markup,
+        }, timeout=15, proxy=settings.PROXY_URL) as resp:
+            result = await resp.json()
+            if result.get("ok"):
+                logger.info(f"换风格成功 new_style={new_style} msg_id={message_id}")
+            else:
+                logger.warning(f"换风格失败: {result}")
 
-    async def _handle_show_images(self, cq_id: str, chat_id: str, sub_id: str = ""):
+    async def _handle_show_images(self, cq_id: str, chat_id: str, message_id: int, sub_id: str = ""):
         await self._answer_callback(cq_id, "\u6b63\u5728\u52a0\u8f7d\u56fe\u7247...")
 
         if not sub_id:
@@ -194,7 +206,11 @@ class TelegramPolling:
 
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMediaGroup"
         try:
-            async with self._session.post(url, json={"chat_id": chat_id, "media": media}, timeout=30) as resp:
+            async with self._session.post(url, json={
+                "chat_id": chat_id,
+                "media": media,
+                "reply_to_message_id": message_id,
+            }, timeout=30, proxy=settings.PROXY_URL) as resp:
                 result = await resp.json()
                 if result.get("ok"):
                     logger.info(f"\u76f8\u518c\u7ec4\u53d1\u9001\u6210\u529f msg_id={result['result'][0]['message_id']}: {sub_id}")
@@ -218,7 +234,7 @@ class TelegramPolling:
             "parse_mode": "HTML",
             "disable_web_page_preview": True,
             "reply_markup": markup,
-        }, timeout=15) as resp:
+        }, timeout=15, proxy=settings.PROXY_URL) as resp:
             result = await resp.json()
             if result.get("ok"):
                 logger.info(f"轮询发送成功 msg_id={result['result']['message_id']}")
@@ -242,7 +258,7 @@ class TelegramPolling:
             "callback_query_id": cq_id,
             "text": text,
             "show_alert": False,
-        }, timeout=10) as resp:
+        }, timeout=10, proxy=settings.PROXY_URL) as resp:
             await resp.json()
 
     async def _get_last_sub_id(self) -> Optional[str]:

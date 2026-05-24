@@ -225,11 +225,11 @@ class TestTelegramPolling:
                 "callback_query": {
                     "id": "cq-1",
                     "data": "show_images:sub-789",
-                    "message": {"chat": {"id": -100123}},
+                    "message": {"chat": {"id": -100123}, "message_id": 101},
                 }
             })
 
-            mock_handler.assert_called_once_with("cq-1", -100123, "sub-789")
+            mock_handler.assert_called_once_with("cq-1", -100123, 101, "sub-789")
 
     @pytest.mark.asyncio
     async def test_polling_show_images_sends_media_group(self):
@@ -256,7 +256,7 @@ class TestTelegramPolling:
             mock_resp.__aenter__.return_value.json = AsyncMock(return_value={"ok": True, "result": [{"message_id": 1}]})
             polling._session.post.return_value = mock_resp
 
-            await polling._handle_show_images("cq-1", -100123, "sub-789")
+            await polling._handle_show_images("cq-1", -100123, 101, "sub-789")
 
             # Should have called sendMediaGroup
             polling._session.post.assert_called_once()
@@ -279,8 +279,8 @@ class TestTelegramPolling:
                 "callback_query": {
                     "id": "cq-2",
                     "data": "change_style:sub-1:normal",
-                    "message": {"chat": {"id": -100456}},
+                    "message": {"chat": {"id": -100456}, "message_id": 202},
                 }
             })
 
-            mock_handler.assert_called_once_with("cq-2", -100456, "sub-1", "normal")
+            mock_handler.assert_called_once_with("cq-2", -100456, 202, "sub-1", "normal")
