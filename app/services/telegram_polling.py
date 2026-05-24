@@ -386,11 +386,11 @@ class TelegramPolling:
             return
         lines = [f"<b>\u8ba2\u9605\u5217\u8868</b> (共 {data['total']} \u6761)\n"]
         for s in items:
-            sid = s["id"][:8]
+            sid = s["id"]
             name = s["name"]
             style = s.get("ai_style", "normal")
             status = s.get("status", "unknown")
-            lines.append(f"\u2022 <b>{name}</b> [{sid}] {style} | {status}")
+            lines.append(f"\u2022 <b>{name}</b>\n  ID: {sid}\n  {style} | {status}")
         await self._send_text(chat_id, "\n".join(lines))
 
     async def _cmd_status(self, chat_id: int, args: list):
@@ -428,7 +428,7 @@ class TelegramPolling:
         if "detail" in data:
             await self._send_text(chat_id, f"\u5220\u9664\u5931\u8d25: {data['detail']}")
         else:
-            await self._send_text(chat_id, f"\u5df2\u5220\u9664: {args[0][:8]}")
+            await self._send_text(chat_id, f"\u5df2\u5220\u9664: {args[0]}")
 
     async def _cmd_retry(self, chat_id: int, args: list):
         if not args:
@@ -448,7 +448,7 @@ class TelegramPolling:
         for h in items:
             source = h.get("source", "?")
             date = h.get("created_at", "")[:16]
-            sid = h.get("subscription_id", "")[:8]
+            sid = h.get("subscription_id", "")
             ai = h.get("ai_summary", "")[:60]
             lines.append(f"\u2022 [{date}] <b>{source}</b> [{sid}]")
             if ai:
