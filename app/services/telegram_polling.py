@@ -708,9 +708,10 @@ class TelegramPolling:
         for s in items:
             sid = s["id"]
             name = s["name"]
+            sub_type = s.get("type", "?")
             style = s.get("ai_style", "normal")
             status = s.get("status", "unknown")
-            lines.append(f"\u2022 <b>{name}</b>\n  ID: {sid}\n  {style} | {status}")
+            lines.append(f"\u2022 <b>{name}</b>\n  ID: {sid}\n  {sub_type} | {style} | {status}")
         await self._send_text(chat_id, "\n".join(lines))
 
     async def _cmd_status(self, chat_id: int, args: list):

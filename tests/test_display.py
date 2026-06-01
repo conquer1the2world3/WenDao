@@ -459,3 +459,58 @@ class TestFoloSubscribeConversation:
             await polling._handle_subscribe_conversation(111, "garbage")
             assert polling._subscribe_sessions[111]["step"] == "ask_folo_view"
             assert "folo_view" not in polling._subscribe_sessions[111]["data"]
+
+
+class TestListShowsType:
+    """Regression tests: /list and success message must display the subscription type so
+    users can verify the type (e.g. 'folo') was actually saved."""
+
+    @pytest.mark.asyncio
+    async def test_list_displays_type_field(self):
+        """/list output must include the subscription type so users can verify folo was saved."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+
+        with patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api, \
+             patch.object(polling, "_send_text", new_callable=AsyncMock) as mock_send:
+            mock_api.return_value = {
+                "total": 1,
+                "items": [{
+                    "id": "abc-123",
+                    "name": "我的Folo",
+                    "type": "folo",
+                    "ai_style": "normal",
+                    "status": "pending",
+                }],
+            }
+
+            await polling._cmd_list(1, [])
+
+            mock_api.assert_called_once_with("GET", "/api/v1/subscriptions/")
+            sent_text = mock_send.call_args[0][1]
+            assert "folo" in sent_text, f"/list output must contain 'folo' type, got: {sent_text}"
+            assert "我的Folo" in sent_text
+
+    @pytest.mark.asyncio
+    async def test_folo_success_message_includes_type(self):
+        """Success message after folo creation must show '类型: folo' so user sees the type was written."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {
+            42: {"step": "ask_folo_token", "data": {
+                "name": "F", "type": "folo", "ai_style": "normal",
+                "notification_method": "telegram", "folo_view": "all",
+            }}
+        }
+
+        with patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api, \
+             patch.object(polling, "_send_text", new_callable=AsyncMock) as mock_send:
+            mock_api.return_value = {"id": "sub-99"}
+
+            await polling._handle_subscribe_conversation(42, "skip")
+
+            method, path, body = mock_api.call_args[0]
+            assert body["type"] == "folo", "API request body must contain type=folo"
+
+            success_msg = mock_send.call_args_list[-1].args[1]
+            assert "folo" in success_msg, f"Success message must show type=folo, got: {success_msg}"
