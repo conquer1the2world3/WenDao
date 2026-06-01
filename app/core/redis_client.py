@@ -1,6 +1,7 @@
 import redis.asyncio as redis
 import json
 import logging
+from datetime import datetime, timedelta
 from typing import Any, Optional, List, Dict
 from app.core.config import settings
 
@@ -279,10 +280,35 @@ class RedisClient:
             logger.error(f"获取全部历史记录失败: {e}")
             return []
 
+    async def set_cache(self, key: str, value: Any, ttl: int) -> bool:
+        """通用缓存写入"""
+        try:
+            await self.redis.set(key, json.dumps(value), ex=ttl)
+            return True
+        except Exception as e:
+            logger.warning(f"缓存写入失败 {key}: {e}")
+            return False
+
+    async def get_cache(self, key: str) -> Optional[Any]:
+        """通用缓存读取"""
+        try:
+            data = await self.redis.get(key)
+            return json.loads(data) if data else None
+        except Exception as e:
+            logger.warning(f"缓存读取失败 {key}: {e}")
+            return None
+
     def _get_timestamp(self) -> str:
         """获取当前时间戳"""
-        from datetime import datetime
         return datetime.now().isoformat()
+
+
+def ttl_until_midnight() -> int:
+    """到次日零点的剩余秒数"""
+    now = datetime.now()
+    tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    return int((tomorrow - now).total_seconds())
+
 
 # 创建全局Redis客户端实例
 redis_client = RedisClient()
