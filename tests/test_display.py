@@ -559,16 +559,16 @@ class TestFoloUndoReadDefaults:
 
     @pytest.mark.asyncio
     async def test_keyboard_includes_undo_all_button(self):
-        """The keyboard must include '✅ 全部撤销' with callback_data='undo_all'."""
+        """The keyboard must include '✅ 全部撤销 (N)' with callback_data='undo_all'."""
         polling = TelegramPolling()
         polling.bot_token = "test:token"
         polling._session = MagicMock()
         polling._session.post = MagicMock(return_value=self._make_send_message_response(1003))
 
         push_data = {
-            "entry_ids": [f"e{i}" for i in range(5)],
-            "titles": [f"T{i}" for i in range(5)],
-            "view_category": "article",
+            "entry_ids": [f"e{i}" for i in range(50)],
+            "titles": [f"T{i}" for i in range(50)],
+            "view_category": "social",
         }
 
         with patch("app.services.telegram_polling.redis_client", MagicMock(
@@ -583,11 +583,15 @@ class TestFoloUndoReadDefaults:
         all_buttons = [b for row in sent_keyboard for b in row]
         undo_all_btn = next((b for b in all_buttons if b["callback_data"] == "undo_all"), None)
         assert undo_all_btn is not None, f"Expected 'undo_all' button, got: {all_buttons}"
-        assert "全部撤销" in undo_all_btn["text"], f"Expected '全部撤销' label, got: {undo_all_btn['text']}"
+        assert "\u5168\u90e8\u64a4\u9500" in undo_all_btn["text"], f"Expected '全部撤销' label, got: {undo_all_btn['text']}"
+        assert "(50)" in undo_all_btn["text"], (
+            f"Expected '(50)' count in label (total available, not displayed 10), got: {undo_all_btn['text']}"
+        )
 
     @pytest.mark.asyncio
-    async def test_undo_all_selects_all_then_calls_mark_unread(self):
-        """undo_all callback: marks all selected, then confirm flow runs mark_folo_unread."""
+    async def test_undo_all_uses_full_push_cache_not_session(self):
+        """undo_all must read folo:push cache and undo ALL fetched entries, not just the
+        5/10 displayed in the session. Verifies with 50 in push, 10 in session."""
         polling = TelegramPolling()
         polling.bot_token = "test:token"
         polling._session = MagicMock()
@@ -595,28 +599,84 @@ class TestFoloUndoReadDefaults:
         session = {
             "sub_id": "sub-x",
             "orig_msg_id": 555,
-            "entries": [{"id": "e1", "title": "A"}, {"id": "e2", "title": "B"}, {"id": "e3", "title": "C"}],
-            "selected": [False, False, False],
+            "entries": [{"id": f"e{i}", "title": f"T{i}"} for i in range(10)],
+            "selected": [False] * 10,
+        }
+        push_data = {
+            "entry_ids": [f"e{i}" for i in range(50)],
+            "titles": [f"T{i}" for i in range(50)],
+            "view_category": "social",
         }
 
+        cache_map = {"session": session, "push": push_data}
+
+        async def fake_get_cache(key):
+            if "folo:undo:session" in key:
+                return cache_map["session"]
+            if "folo:push" in key:
+                return cache_map["push"]
+            return None
+
+        mock_redis = MagicMock()
+        mock_redis.delete = AsyncMock()
+        deleted_keys = []
+        async def track_delete(key):
+            deleted_keys.append(key)
+        mock_redis.delete = track_delete
+
         with patch("app.services.telegram_polling.redis_client", MagicMock(
-            get_cache=AsyncMock(return_value=session),
+            get_cache=fake_get_cache,
+            set_cache=AsyncMock(),
+            redis=mock_redis,
+        )), patch(
+            "app.services.telegram_polling.mark_folo_unread",
+            new_callable=AsyncMock,
+            return_value=50,
+        ) as mock_unread, patch.object(polling, "_delete_message", new_callable=AsyncMock), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock) as mock_ans:
+
+            await polling._handle_undo_all("cq-4", -100123, 999)
+
+        mock_unread.assert_awaited_once()
+        sent_ids = mock_unread.await_args.args[0]
+        assert len(sent_ids) == 50, f"Expected 50 IDs (full push), got {len(sent_ids)}"
+        assert sent_ids == [f"e{i}" for i in range(50)], "Must send ALL 50 push IDs, not just session 10"
+
+        answer_text = mock_ans.await_args.args[1]
+        assert "50/50" in answer_text, f"Expected '50/50' confirmation, got: {answer_text}"
+        assert any("folo:push" in k for k in deleted_keys), (
+            f"Push cache must be deleted after full undo, deleted: {deleted_keys}"
+        )
+        assert any("folo:undo:session" in k for k in deleted_keys), (
+            f"Session must be deleted after full undo, deleted: {deleted_keys}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_undo_all_no_push_data_fails_gracefully(self):
+        """If push cache is gone (TTL expired), answer with clear error, no API call."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._session = MagicMock()
+
+        session = {"sub_id": "sub-x", "orig_msg_id": 555, "entries": [], "selected": []}
+
+        async def fake_get_cache(key):
+            return session if "session" in key else None
+
+        with patch("app.services.telegram_polling.redis_client", MagicMock(
+            get_cache=fake_get_cache,
             set_cache=AsyncMock(),
             redis=MagicMock(delete=AsyncMock()),
         )), patch(
             "app.services.telegram_polling.mark_folo_unread",
             new_callable=AsyncMock,
-            return_value=3,
         ) as mock_unread, patch.object(polling, "_delete_message", new_callable=AsyncMock), \
-             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock) as mock_ans:
 
-            await polling._handle_undo_all("cq-4", -100123, 999)
+            await polling._handle_undo_all("cq", -100123, 999)
 
-        assert session["selected"] == [True, True, True], (
-            f"Expected all selected, got {session['selected']}"
-        )
-        mock_unread.assert_awaited_once()
-        assert mock_unread.await_args.args[0] == ["e1", "e2", "e3"]
+        mock_unread.assert_not_awaited()
+        assert "\u5931\u6548" in mock_ans.await_args.args[1] or "\u4f1a\u8bdd" in mock_ans.await_args.args[1]
 
     @pytest.mark.asyncio
     async def test_undo_all_router_routes_to_handler(self):

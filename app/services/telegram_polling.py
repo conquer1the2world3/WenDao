@@ -344,7 +344,7 @@ class TelegramPolling:
         if row:
             keyboard.append(row)
         keyboard.append([
-            {"text": "\u2705 \u5168\u90e8\u64a4\u9500", "callback_data": "undo_all"},
+            {"text": f"\u2705 \u5168\u90e8\u64a4\u9500 ({total_available})", "callback_data": "undo_all"},
             {"text": "\u2705 \u786e\u8ba4", "callback_data": "confirm_undo"},
         ])
         keyboard.append([
@@ -492,19 +492,39 @@ class TelegramPolling:
         await self._answer_callback(cq_id, "\u5df2\u53d6\u6d88")
 
     async def _handle_undo_all(self, cq_id: str, chat_id: str, message_id: int):
-        """一键全选并确认撤销"""
+        """撤销本次推送抓取的全部条目（不限于展示的 10/5 条）"""
         session_key = f"folo:undo:session:{message_id}"
         session = await redis_client.get_cache(session_key)
         if not session:
             await self._answer_callback(cq_id, "\u4f1a\u8bdd\u5df2\u8fc7\u671f")
             return
-        entries = session.get("entries", [])
-        if not entries:
+
+        sub_id = session.get("sub_id")
+        orig_msg_id = session.get("orig_msg_id")
+        if not sub_id or not orig_msg_id:
+            await self._answer_callback(cq_id, "\u65e0\u6548\u4f1a\u8bdd")
+            return
+
+        push_key = f"folo:push:{sub_id}:{orig_msg_id}"
+        push_data = await redis_client.get_cache(push_key)
+        if not push_data:
+            await self._answer_callback(cq_id, "\u63a8\u9001\u6570\u636e\u5df2\u5931\u6548")
+            return
+
+        all_entry_ids = push_data.get("entry_ids", [])
+        if not all_entry_ids:
             await self._answer_callback(cq_id, "\u6ca1\u6709\u53ef\u64a4\u9500\u7684\u6761\u76ee")
             return
-        session["selected"] = [True] * len(entries)
-        await redis_client.set_cache(session_key, session, 3600)
-        await self._handle_confirm_undo(cq_id, chat_id, message_id)
+
+        success_count = await mark_folo_unread(all_entry_ids)
+
+        await redis_client.redis.delete(push_key)
+        await redis_client.redis.delete(session_key)
+        await self._delete_message(chat_id, message_id)
+        await self._answer_callback(
+            cq_id,
+            f"\u5df2\u5168\u90e8\u64a4\u9500 {success_count}/{len(all_entry_ids)} \u6761"
+        )
 
     async def _handle_next_page(self, cq_id: str, chat_id: str, message_id: int, sub_id: str = "", page_identifier: str = ""):
         if not sub_id or not page_identifier:

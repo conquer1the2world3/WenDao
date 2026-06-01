@@ -1,25 +1,31 @@
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 from typing import Optional
 import os
 
 class Settings(BaseSettings):
     """应用配置"""
-    
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
     # 应用配置
     APP_NAME: str = "AI自动化订阅助手"
     VERSION: str = "1.0.0"
     DEBUG: bool = True
     HOST: str = "0.0.0.0"
     PORT: int = 8000
-    
+
     # OpenAI配置
     OPENAI_API_KEY: str = ""
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
     OPENAI_MODEL: str = "gpt-3.5-turbo"
     OPENAI_MAX_TOKENS: int = 500
     OPENAI_TEMPERATURE: float = 0.7
-    
+
     # Redis配置
     REDIS_HOST: str = "localhost"
     REDIS_PORT: int = 6379
@@ -27,15 +33,15 @@ class Settings(BaseSettings):
     REDIS_PASSWORD: Optional[str] = None
     REDIS_SUBSCRIPTION_QUEUE: str = "subscription_queue"
     REDIS_NOTIFICATION_QUEUE: str = "notification_queue"
-    
+
     # 任务调度配置
     SCHEDULER_INTERVAL_MINUTES: float = 5  # 检查订阅状态的间隔（分钟）
     MAX_RETRY_COUNT: int = 3  # 最大重试次数
-    
+
     # Webhook配置
     WEBHOOK_TIMEOUT: int = 10  # 超时时间（秒）
     DEFAULT_WEBHOOK_URL: Optional[str] = None
-    
+
     # Telegram配置
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
@@ -55,10 +61,6 @@ class Settings(BaseSettings):
     # 安全配置
     API_KEY_HEADER: str = "X-API-Key"
     API_KEYS: list = []  # 允许的API密钥列表
-    
-    class Config:
-        env_file = ".env"
-        case_sensitive = True
 
 # 创建全局配置实例
 settings = Settings()
