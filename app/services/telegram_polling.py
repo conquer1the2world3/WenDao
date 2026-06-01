@@ -348,7 +348,7 @@ class TelegramPolling:
             {"text": "\u2705 \u786e\u8ba4", "callback_data": "confirm_undo"},
         ])
         keyboard.append([
-            {"text": "\u274c \u53d6\u6d62", "callback_data": "cancel_undo"},
+            {"text": "\u274c \u53d6\u6d88", "callback_data": "cancel_undo"},
         ])
         markup = {"inline_keyboard": keyboard}
 

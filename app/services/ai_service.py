@@ -480,7 +480,7 @@ class AIService:
             custom_template = context.get("ai_prompt_template")
             source_type = context.get("type", "news")
 
-            language = context.get("language") or detect_language(items)
+            language = "zh"
 
             is_folo = source_type == "folo"
             folo_view_category = data.get("folo_view_category", "default") if is_folo else None
@@ -566,7 +566,7 @@ class AIService:
     async def _fallback_content(self, context: Dict[str, Any], items_text: str = "") -> Dict[str, Any]:
         data = context.get("data", {})
         items = data.get("items", [])
-        language = context.get("language") or detect_language(items)
+        language = "zh"
         source_type = context.get("type", "news")
         is_folo = source_type == "folo"
         if items:

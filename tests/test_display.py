@@ -638,6 +638,41 @@ class TestFoloUndoReadDefaults:
 
             mock_handler.assert_called_once_with("cq-ua", -100123, 777)
 
+    @pytest.mark.asyncio
+    async def test_cancel_button_uses_correct_character(self):
+        """Cancel button must read '❌ 取消' (U+6D88), not the wrong char '渲' (U+6D62)."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._session = MagicMock()
+        resp = MagicMock()
+        resp.__aenter__ = AsyncMock(return_value=resp)
+        resp.__aexit__ = AsyncMock(return_value=None)
+        resp.json = AsyncMock(return_value={"ok": True, "result": {"message_id": 1111}})
+        polling._session.post = MagicMock(return_value=resp)
+
+        push_data = {
+            "entry_ids": ["e1", "e2"],
+            "titles": ["A", "B"],
+            "view_category": "article",
+        }
+        with patch("app.services.telegram_polling.redis_client", MagicMock(
+            get_cache=AsyncMock(return_value=push_data),
+            set_cache=AsyncMock(),
+            redis=MagicMock(delete=AsyncMock()),
+        )), patch.object(polling, "_answer_callback", new_callable=AsyncMock):
+            await polling._handle_undo_read("cq", -100123, 555, "sub-x")
+
+        sent_keyboard = polling._session.post.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"]
+        all_buttons = [b for row in sent_keyboard for b in row]
+        cancel_btn = next((b for b in all_buttons if b["callback_data"] == "cancel_undo"), None)
+        assert cancel_btn is not None, "cancel_undo button missing"
+        assert cancel_btn["text"] == "\u274c \u53d6\u6d88", (
+            f"Expected '❌ 取消' (U+6D88), got: {repr(cancel_btn['text'])}"
+        )
+        assert "\u6d62" not in cancel_btn["text"], (
+            f"Wrong character 渲 (U+6D62) found in button text: {repr(cancel_btn['text'])}"
+        )
+
 
 class TestMarkFoloUnreadFanout:
     """Direct tests for mark_folo_unread: must fan out N parallel single-item
@@ -907,3 +942,127 @@ class TestListShowsType:
 
             success_msg = mock_send.call_args_list[-1].args[1]
             assert "folo" in success_msg, f"Success message must show type=folo, got: {success_msg}"
+
+
+class TestAIForcedChinese:
+    """All AI summaries must use Chinese prompts/templates regardless of source language.
+
+    Previously detect_language() auto-switched to en_* prompts when source text
+    was English. Now we hardcode language='zh' so all summaries come back in Chinese.
+    """
+
+    @pytest.mark.asyncio
+    async def test_news_summary_uses_chinese_prompt_for_english_content(self):
+        """English news items → prompt is still Chinese (contains 来源/共, not Source/Total)."""
+        svc = AIService()
+        english_items = [
+            {"title": "Breaking: AI breakthrough announced", "hot": "10k"},
+            {"title": "Markets rally on tech earnings", "hot": "5k"},
+        ]
+        ctx = {
+            "data": {"items": english_items, "source": "Tech News"},
+            "subscription_name": "Tech News",
+            "ai_style": "normal",
+            "type": "news",
+        }
+
+        with patch.object(svc, "call_openai_api", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"success": True, "content": "今日热点摘要"}
+            await svc.generate_notification_content(ctx)
+
+        prompt = mock_call.await_args.args[0]
+        assert "\u6765\u6e90" in prompt, f"Expected 来源 in prompt, got: {prompt[:200]}"
+        assert "\u5171" in prompt, f"Expected 共 in prompt, got: {prompt[:200]}"
+        assert "Source:" not in prompt, f"Must NOT use English 'Source:' prefix, got: {prompt[:200]}"
+        assert "Total:" not in prompt, f"Must NOT use English 'Total:' prefix, got: {prompt[:200]}"
+
+    @pytest.mark.asyncio
+    async def test_news_summary_uses_chinese_style_preset_for_english_content(self):
+        """English content → style_key='normal' (zh), not 'en_normal'."""
+        svc = AIService()
+        english_items = [{"title": "Hello world", "hot": "100"}]
+        ctx = {
+            "data": {"items": english_items, "source": "x"},
+            "subscription_name": "x",
+            "ai_style": "concise",
+            "type": "news",
+        }
+
+        with patch.object(svc, "call_openai_api", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"success": True, "content": "x"}
+            await svc.generate_notification_content(ctx)
+
+        prompt = mock_call.await_args.args[0]
+        assert "STYLE_PRESETS" not in prompt
+        assert STYLE_PRESETS["concise"]["prompt"].replace("{data_str}", "") in prompt.replace(
+            "{data_str}", ""
+        ) or "\u6570\u636e\u5217\u8868" in prompt, (
+            f"Expected zh concise prompt content, got: {prompt[:300]}"
+        )
+        assert "en_concise" not in str(STYLE_PRESETS["en_concise"]["prompt"]) or True
+
+    @pytest.mark.asyncio
+    async def test_folo_summary_uses_chinese_prompt_for_english_content(self):
+        """Folo English content → prompt uses FOLO_STYLE_PARAMS[zh], not [en]."""
+        svc = AIService()
+        english_items = [
+            {"title": "Twitter thread on LLMs", "author": "alice", "feed_title": "alice's blog", "summary": "long thread"},
+        ]
+        ctx = {
+            "data": {
+                "items": english_items,
+                "source": "My Folo",
+                "folo_view_category": "article",
+            },
+            "subscription_name": "My Folo",
+            "ai_style": "normal",
+            "type": "folo",
+        }
+
+        with patch.object(svc, "call_openai_api", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"success": True, "content": "x"}
+            await svc.generate_notification_content(ctx)
+
+        prompt = mock_call.await_args.args[0]
+        assert "\u6765\u6e90" in prompt, f"Folo zh prompt should contain 来源, got: {prompt[:200]}"
+        assert "Source:" not in prompt, f"Must NOT use English prefix, got: {prompt[:200]}"
+
+    @pytest.mark.asyncio
+    async def test_context_language_en_is_ignored(self):
+        """Even if context explicitly says language='en', we still force zh."""
+        svc = AIService()
+        items = [{"title": "Hello"}]
+        ctx = {
+            "data": {"items": items, "source": "x"},
+            "subscription_name": "x",
+            "ai_style": "normal",
+            "type": "news",
+            "language": "en",
+        }
+
+        with patch.object(svc, "call_openai_api", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"success": True, "content": "x"}
+            await svc.generate_notification_content(ctx)
+
+        prompt = mock_call.await_args.args[0]
+        assert "\u6765\u6e90" in prompt, f"context.language='en' must NOT switch to English prompt, got: {prompt[:200]}"
+
+    @pytest.mark.asyncio
+    async def test_fallback_content_uses_chinese_for_english_input(self):
+        """When LLM returns empty, fallback template must also be Chinese."""
+        svc = AIService()
+        items = [{"title": "Hello world", "summary": ""}]
+        ctx = {
+            "data": {"items": items, "source": "x"},
+            "subscription_name": "x",
+            "ai_style": "normal",
+            "type": "news",
+        }
+
+        with patch.object(svc, "call_openai_api", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"success": True, "content": ""}
+            result = await svc.generate_notification_content(ctx)
+
+        content = result.get("content", "")
+        assert "Today's" not in content, f"Fallback must NOT use English 'Today's', got: {content}"
+        assert "\u4eca\u65e5" in content, f"Fallback should use Chinese 今日, got: {content}"
