@@ -284,3 +284,178 @@ class TestTelegramPolling:
             })
 
             mock_handler.assert_called_once_with("cq-2", -100456, 202, "sub-1", "normal")
+
+
+class TestFoloPagination:
+    """Tests for Folo subscription cursor pagination feature."""
+
+    def test_notification_keyboard_folo_with_next_page(self):
+        """Verify folo keyboard includes '下一页' button when page_identifier is set."""
+        svc = NotificationService()
+        keyboard = svc._build_inline_keyboard("sub-folo", "normal", is_folo=True, page_identifier="12345")
+
+        rows = keyboard["inline_keyboard"]
+        assert len(rows) == 2, f"Expected 2 rows (base + folo), got {len(rows)}"
+
+        folo_row = rows[1]
+        assert len(folo_row) == 2, f"Expected 2 folo buttons (下一页 + 撤销已读), got {len(folo_row)}"
+        assert folo_row[0]["text"] == "⏭️ 下一页"
+        assert folo_row[0]["callback_data"] == "next_page:sub-folo:12345"
+        assert folo_row[1]["text"] == "↩️ 撤销已读"
+        assert folo_row[1]["callback_data"] == "undo_read:sub-folo"
+
+    def test_notification_keyboard_folo_without_next_page(self):
+        """Verify folo keyboard only has '撤销已读' when page_identifier is empty."""
+        svc = NotificationService()
+        keyboard = svc._build_inline_keyboard("sub-folo", "normal", is_folo=True, page_identifier="")
+
+        rows = keyboard["inline_keyboard"]
+        assert len(rows) == 2, f"Expected 2 rows (base + folo), got {len(rows)}"
+
+        folo_row = rows[1]
+        assert len(folo_row) == 1, f"Expected 1 folo button (only 撤销已读), got {len(folo_row)}"
+        assert folo_row[0]["text"] == "↩️ 撤销已读"
+        assert folo_row[0]["callback_data"] == "undo_read:sub-folo"
+
+    def test_notification_keyboard_non_folo(self):
+        """Verify non-folo subscriptions are unaffected by is_folo / page_identifier params."""
+        svc = NotificationService()
+        keyboard = svc._build_inline_keyboard("sub-xyz", "normal", is_folo=False, page_identifier="12345")
+
+        rows = keyboard["inline_keyboard"]
+        assert len(rows) == 1, f"Expected 1 row for non-folo, got {len(rows)}"
+        assert len(rows[0]) == 2, "Expected 2 standard buttons for non-folo"
+
+    @pytest.mark.asyncio
+    async def test_polling_build_keyboard_folo_with_next_page(self):
+        """Verify telegram_polling _build_keyboard includes 下一页 for folo."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+
+        keyboard = polling._build_keyboard("sub-folo", "normal", is_folo=True, page_identifier="99999")
+        rows = keyboard["inline_keyboard"]
+        assert len(rows) == 2, f"Expected 2 rows, got {len(rows)}"
+
+        folo_row = rows[1]
+        assert folo_row[0]["text"] == "⏭️ 下一页"
+        assert folo_row[0]["callback_data"] == "next_page:sub-folo:99999"
+        assert folo_row[1]["text"] == "↩️ 撤销已读"
+
+    @pytest.mark.asyncio
+    async def test_next_page_handler_routes(self):
+        """Verify _handle_update routes next_page to _handle_next_page."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._session = MagicMock()
+
+        with patch.object(polling, "_handle_next_page", new_callable=AsyncMock) as mock_handler, \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
+
+            await polling._handle_update({
+                "callback_query": {
+                    "id": "cq-next",
+                    "data": "next_page:sub-folo:99999",
+                    "message": {"chat": {"id": -100123}, "message_id": 303},
+                }
+            })
+
+            mock_handler.assert_called_once_with("cq-next", -100123, 303, "sub-folo", "99999")
+
+
+class TestFoloSubscribeConversation:
+    """Tests for the interactive Folo subscription creation flow."""
+
+    @pytest.mark.asyncio
+    async def test_folo_full_flow_with_token(self):
+        """Full folo flow: name→folo→style→telegram→view→token→create with explicit token."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {123: {"step": "ask_name", "data": {}}}
+
+        with patch.object(polling, "_send_text", new_callable=AsyncMock), \
+             patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"id": "sub-new"}
+
+            await polling._handle_subscribe_conversation(123, "我的Folo")
+            assert polling._subscribe_sessions[123]["step"] == "ask_type"
+
+            await polling._handle_subscribe_conversation(123, "folo")
+            assert polling._subscribe_sessions[123]["data"]["type"] == "folo"
+            assert polling._subscribe_sessions[123]["step"] == "ask_style"
+
+            await polling._handle_subscribe_conversation(123, "normal")
+            assert polling._subscribe_sessions[123]["step"] == "ask_notification"
+
+            await polling._handle_subscribe_conversation(123, "telegram")
+            assert polling._subscribe_sessions[123]["step"] == "ask_folo_view"
+
+            await polling._handle_subscribe_conversation(123, "articles")
+            assert polling._subscribe_sessions[123]["data"]["folo_view"] == "articles"
+            assert polling._subscribe_sessions[123]["step"] == "ask_folo_token"
+
+            await polling._handle_subscribe_conversation(123, "my-secret-token")
+
+            assert 123 not in polling._subscribe_sessions
+            mock_api.assert_called_once()
+            method, path, body = mock_api.call_args[0]
+            assert method == "POST"
+            assert path == "/api/v1/subscriptions/"
+            assert body["type"] == "folo"
+            assert body["config"]["folo_view"] == "articles"
+            assert body["config"]["folo_token"] == "my-secret-token"
+
+    @pytest.mark.asyncio
+    async def test_folo_flow_skip_token(self):
+        """Folo flow with 'skip' token uses server default (no folo_token in config)."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {
+            456: {"step": "ask_folo_token", "data": {
+                "name": "F", "type": "folo", "ai_style": "normal",
+                "notification_method": "telegram", "folo_view": "all",
+            }}
+        }
+
+        with patch.object(polling, "_send_text", new_callable=AsyncMock), \
+             patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"id": "sub-2"}
+
+            await polling._handle_subscribe_conversation(456, "skip")
+
+            method, path, body = mock_api.call_args[0]
+            assert body["config"]["folo_view"] == "all"
+            assert "folo_token" not in body["config"]
+
+    @pytest.mark.asyncio
+    async def test_folo_view_numeric_choice(self):
+        """Numeric view choice maps correctly (3 → social)."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {
+            789: {"step": "ask_folo_view", "data": {
+                "name": "F", "type": "folo", "ai_style": "normal",
+                "notification_method": "telegram",
+            }}
+        }
+
+        with patch.object(polling, "_send_text", new_callable=AsyncMock):
+            await polling._handle_subscribe_conversation(789, "3")
+            assert polling._subscribe_sessions[789]["data"]["folo_view"] == "social"
+            assert polling._subscribe_sessions[789]["step"] == "ask_folo_token"
+
+    @pytest.mark.asyncio
+    async def test_folo_view_invalid_stays(self):
+        """Invalid view keeps the step at ask_folo_view."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {
+            111: {"step": "ask_folo_view", "data": {
+                "name": "F", "type": "folo", "ai_style": "normal",
+                "notification_method": "telegram",
+            }}
+        }
+
+        with patch.object(polling, "_send_text", new_callable=AsyncMock):
+            await polling._handle_subscribe_conversation(111, "garbage")
+            assert polling._subscribe_sessions[111]["step"] == "ask_folo_view"
+            assert "folo_view" not in polling._subscribe_sessions[111]["data"]

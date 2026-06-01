@@ -6,10 +6,11 @@ from typing import Any, Dict, List, Optional
 import aiohttp
 
 from app.core.config import settings
-from app.core.redis_client import redis_client
+from app.core.redis_client import redis_client, ttl_until_midnight
 from app.services.ai_service import AIService
 from app.services.notification_service import NotificationService
 from app.services.rag_service import rag_service
+from app.services.content_fetcher import mark_folo_unread
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,12 @@ class TelegramPolling:
                 break
             except Exception as e:
                 logger.warning(f"Telegram轮询异常: {e}")
+                # 连接断开后重建 session，避免持续阻塞
+                try:
+                    await self._session.close()
+                except Exception:
+                    pass
+                self._session = aiohttp.ClientSession()
                 await asyncio.sleep(5)
 
     async def _poll_once(self):
@@ -98,6 +105,18 @@ class TelegramPolling:
                 await self._handle_change_style(cq_id, chat_id, message_id, *args)
             elif action == "show_images":
                 await self._handle_show_images(cq_id, chat_id, message_id, *args)
+            elif action == "delete_confirm":
+                await self._handle_delete_confirm(cq_id, chat_id, message_id, *args)
+            elif action == "undo_read":
+                await self._handle_undo_read(cq_id, chat_id, message_id, *args)
+            elif action == "toggle_undo":
+                await self._handle_toggle_undo(cq_id, chat_id, message_id, *args)
+            elif action == "confirm_undo":
+                await self._handle_confirm_undo(cq_id, chat_id, message_id)
+            elif action == "cancel_undo":
+                await self._handle_cancel_undo(cq_id, chat_id, message_id)
+            elif action == "next_page":
+                await self._handle_next_page(cq_id, chat_id, message_id, *args)
             else:
                 await self._answer_callback(cq_id, "未知操作")
         except Exception as e:
@@ -128,30 +147,43 @@ class TelegramPolling:
             idx = 0
         new_style = STYLE_CYCLE[idx]
 
-        # 用新风格重新生成AI摘要
+        # 用新风格重新生成AI摘要（优先读Redis缓存）
         items = raw.get("items", [])
         source = raw.get("source", "资讯")
-        items_text = ""
-        for i, item in enumerate(items[:10]):
-            title = item.get("title", "")
-            hot = item.get("hot", "")
-            summary = item.get("summary", "")
-            items_text += f"{i+1}. {title}"
-            if hot:
-                items_text += f" [{hot}]"
-            if summary:
-                items_text += f"   背景：{summary[:120]}"
-            items_text += "\n"
-
-        context = {
-            "data": {"items": items, "source": source},
-            "subscription_name": source,
-            "ai_style": new_style,
-        }
-        ai_result = await self.ai_service.generate_notification_content(context)
-        ai_summary = ai_result.get("content", "") if ai_result.get("success") else ""
-
         telegraph_url = raw.get("telegraph_url", "")
+
+        cache_key = f"cache:ai:{sub_id}:{new_style}"
+        cached = await redis_client.get_cache(cache_key)
+        if cached and cached.get("content"):
+            ai_summary = cached["content"]
+            telegraph_url = cached.get("telegraph_url", telegraph_url)
+            logger.info(f"\u6362\u98ce\u683c\u547d\u4e2d\u7f13\u5b58 new_style={new_style}")
+        else:
+            items_text = ""
+            for i, item in enumerate(items[:10]):
+                title = item.get("title", "")
+                hot = item.get("hot", "")
+                summary = item.get("summary", "")
+                items_text += f"{i+1}. {title}"
+                if hot:
+                    items_text += f" [{hot}]"
+                if summary:
+                    items_text += f"   背景：{summary[:120]}"
+                items_text += "\n"
+
+            context = {
+                "data": {"items": items, "source": source},
+                "subscription_name": source,
+                "ai_style": new_style,
+            }
+            ai_result = await self.ai_service.generate_notification_content(context)
+            ai_summary = ai_result.get("content", "") if ai_result.get("success") else ""
+
+            if ai_summary:
+                await redis_client.set_cache(cache_key, {
+                    "content": ai_summary,
+                    "telegraph_url": telegraph_url,
+                }, ttl_until_midnight())
         header = f"\U0001f504 <b>{source}</b>（{new_style}风格）"
         footer = f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>" if telegraph_url else ""
         lines = [header]
@@ -173,7 +205,14 @@ class TelegramPolling:
             else:
                 text = text[:4096]
 
-        markup = self._build_keyboard(sub_id, new_style)
+        is_folo = any(item.get("entry_id") for item in raw.get("items", []))
+        page_identifier = ""
+        if is_folo:
+            cursor_key = f"folo:page:{sub_id}:{message_id}"
+            cursor_data = await redis_client.get_cache(cursor_key)
+            if cursor_data:
+                page_identifier = str(message_id)
+        markup = self._build_keyboard(sub_id, new_style, is_folo=is_folo, page_identifier=page_identifier)
         url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
         async with self._session.post(url, json={
             "chat_id": chat_id,
@@ -251,6 +290,240 @@ class TelegramPolling:
             logger.error(f"\u76f8\u518c\u7ec4\u8bf7\u6c42\u5931\u8d25: {e}")
             await self._answer_callback(cq_id, "\u53d1\u9001\u5931\u8d25")
 
+    # ------------------------------------------------------------------ #
+    #  Folo undo-read callback handlers
+    # ------------------------------------------------------------------ #
+
+    async def _handle_undo_read(self, cq_id: str, chat_id: str, message_id: int, sub_id: str = ""):
+        """撤销已读：展示条目选择列表"""
+        if not sub_id:
+            await self._answer_callback(cq_id, "无效订阅")
+            return
+
+        push_key = f"folo:push:{sub_id}:{message_id}"
+        data = await redis_client.get_cache(push_key)
+        if not data:
+            await self._answer_callback(cq_id, "未找到可撤销的条目")
+            return
+
+        entry_ids = data.get("entry_ids", [])
+        titles = data.get("titles", [])
+        if not entry_ids:
+            await self._answer_callback(cq_id, "没有可撤销的条目")
+            return
+
+        display_count = min(len(entry_ids), 20)
+        display_ids = entry_ids[:display_count]
+        display_titles = titles[:display_count]
+        if len(entry_ids) > 20:
+            display_titles = display_titles + [f"...及其他 {len(entry_ids) - 20} 条"]
+
+        selected = [False] * len(display_ids)
+
+        text = "\U0001f4dd <b>\u9009\u62e9\u8981\u64a4\u9500\u5df2\u8bfb\u7684\u5185\u5bb9\uff1a</b>\n\n"
+        for i, title in enumerate(display_titles[:20]):
+            text += f"\u2610 {i+1}. {title[:60]}\n"
+        text += "\n\u70b9\u51fb\u4e0b\u65b9\u6309\u94ae\u5207\u6362\u9009\u62e9\uff0c\u5b8c\u6210\u540e\u70b9\u51fb\u786e\u8ba4\u3002"
+
+        keyboard = []
+        row = []
+        for i in range(display_count):
+            row.append({"text": f"\u2610 {i+1}", "callback_data": f"toggle_undo:{i}"})
+            if len(row) >= 3:
+                keyboard.append(row)
+                row = []
+        if row:
+            keyboard.append(row)
+        keyboard.append([
+            {"text": "\u2705 \u786e\u8ba4", "callback_data": "confirm_undo"},
+            {"text": "\u274c \u53d6\u6d88", "callback_data": "cancel_undo"},
+        ])
+        markup = {"inline_keyboard": keyboard}
+
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        async with self._session.post(url, json={
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": markup,
+        }, timeout=15, proxy=settings.PROXY_URL) as resp:
+            result = await resp.json()
+            if not result.get("ok"):
+                await self._answer_callback(cq_id, "\u53d1\u9001\u5931\u8d25")
+                return
+            sel_msg_id = result["result"]["message_id"]
+
+        session_key = f"folo:undo:session:{sel_msg_id}"
+        entries = [{"id": eid, "title": t} for eid, t in zip(display_ids, display_titles)]
+        await redis_client.set_cache(session_key, {
+            "sub_id": sub_id,
+            "orig_msg_id": message_id,
+            "entries": entries,
+            "selected": selected,
+        }, 3600)
+
+        await self._answer_callback(cq_id, "\u8bf7\u9009\u62e9\u8981\u64a4\u9500\u7684\u6761\u76ee")
+
+    async def _handle_toggle_undo(self, cq_id: str, chat_id: str, message_id: int, index_str: str = ""):
+        """切换条目的选择状态"""
+        try:
+            index = int(index_str)
+        except (ValueError, IndexError):
+            await self._answer_callback(cq_id, "\u65e0\u6548\u9009\u62e9")
+            return
+
+        session_key = f"folo:undo:session:{message_id}"
+        session = await redis_client.get_cache(session_key)
+        if not session:
+            await self._answer_callback(cq_id, "\u4f1a\u8bdd\u5df2\u8fc7\u671f")
+            return
+
+        selected = session["selected"]
+        if index < 0 or index >= len(selected):
+            await self._answer_callback(cq_id, "\u65e0\u6548\u7d22\u5f15")
+            return
+
+        selected[index] = not selected[index]
+        session["selected"] = selected
+        await redis_client.set_cache(session_key, session, 3600)
+
+        entries = session["entries"]
+        text = "\U0001f4dd <b>\u9009\u62e9\u8981\u64a4\u9500\u5df2\u8bfb\u7684\u5185\u5bb9\uff1a</b>\n\n"
+        for i, entry in enumerate(entries):
+            status = "\u2611" if selected[i] else "\u2610"
+            text += f"{status} {i+1}. {entry['title'][:60]}\n"
+        text += "\n\u70b9\u51fb\u4e0b\u65b9\u6309\u94ae\u5207\u6362\u9009\u62e9\uff0c\u5b8c\u6210\u540e\u70b9\u51fb\u786e\u8ba4\u3002"
+
+        keyboard = []
+        row = []
+        for i in range(len(entries)):
+            status = "\u2611" if selected[i] else "\u2610"
+            row.append({"text": f"{status} {i+1}", "callback_data": f"toggle_undo:{i}"})
+            if len(row) >= 3:
+                keyboard.append(row)
+                row = []
+        if row:
+            keyboard.append(row)
+        keyboard.append([
+            {"text": "\u2705 \u786e\u8ba4", "callback_data": "confirm_undo"},
+            {"text": "\u274c \u53d6\u6d88", "callback_data": "cancel_undo"},
+        ])
+        markup = {"inline_keyboard": keyboard}
+
+        url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
+        async with self._session.post(url, json={
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": markup,
+        }, timeout=15, proxy=settings.PROXY_URL) as resp:
+            await resp.json()
+
+        await self._answer_callback(cq_id)
+
+    async def _handle_confirm_undo(self, cq_id: str, chat_id: str, message_id: int):
+        """确认撤销已读"""
+        session_key = f"folo:undo:session:{message_id}"
+        session = await redis_client.get_cache(session_key)
+        if not session:
+            await self._answer_callback(cq_id, "\u4f1a\u8bdd\u5df2\u8fc7\u671f")
+            return
+
+        selected = session.get("selected", [])
+        entries = session.get("entries", [])
+        selected_entries = [
+            entries[i] for i in range(len(entries))
+            if i < len(selected) and selected[i]
+        ]
+
+        if not selected_entries:
+            await self._answer_callback(cq_id, "\u8bf7\u81f3\u5c11\u9009\u62e9\u4e00\u9879")
+            return
+
+        success_count = 0
+        for entry in selected_entries:
+            ok = await mark_folo_unread(entry["id"])
+            if ok:
+                success_count += 1
+
+        orig_msg_id = session.get("orig_msg_id")
+        sub_id = session.get("sub_id")
+        if orig_msg_id and sub_id:
+            push_key = f"folo:push:{sub_id}:{orig_msg_id}"
+            stored = await redis_client.get_cache(push_key)
+            if stored:
+                unmarked_ids = {e["id"] for e in selected_entries}
+                remaining_ids = []
+                remaining_titles = []
+                for eid, title in zip(stored.get("entry_ids", []), stored.get("titles", [])):
+                    if eid not in unmarked_ids:
+                        remaining_ids.append(eid)
+                        remaining_titles.append(title)
+                if remaining_ids:
+                    stored["entry_ids"] = remaining_ids
+                    stored["titles"] = remaining_titles
+                    await redis_client.set_cache(push_key, stored, ttl_until_midnight())
+                else:
+                    await redis_client.redis.delete(push_key)
+
+        await redis_client.redis.delete(session_key)
+
+        await self._delete_message(chat_id, message_id)
+
+        await self._answer_callback(
+            cq_id,
+            f"\u5df2\u64a4\u9500 {success_count}/{len(selected_entries)} \u6761"
+        )
+
+    async def _handle_cancel_undo(self, cq_id: str, chat_id: str, message_id: int):
+        session_key = f"folo:undo:session:{message_id}"
+        await redis_client.redis.delete(session_key)
+        await self._delete_message(chat_id, message_id)
+        await self._answer_callback(cq_id, "\u5df2\u53d6\u6d88")
+
+    async def _handle_next_page(self, cq_id: str, chat_id: str, message_id: int, sub_id: str = "", page_identifier: str = ""):
+        if not sub_id or not page_identifier:
+            await self._answer_callback(cq_id, "\u65e0\u6548\u53c2\u6570")
+            return
+
+        cursor_key = f"folo:page:{sub_id}:{page_identifier}"
+        cursor_data = await redis_client.get_cache(cursor_key)
+        if not cursor_data:
+            await self._answer_callback(cq_id, "\u5df2\u5230\u6700\u540e\u4e00\u9875")
+            return
+
+        cursor = cursor_data.get("cursor")
+        if not cursor:
+            await self._answer_callback(cq_id, "\u6ca1\u6709\u66f4\u591a\u5185\u5bb9")
+            return
+
+        await self._answer_callback(cq_id, "\u6b63\u5728\u52a0\u8f7d\u4e0b\u4e00\u9875...")
+
+        sub_data = await redis_client.get_subscription_data(sub_id)
+        if not sub_data:
+            await self._answer_callback(cq_id, "\u8ba2\u9605\u4e0d\u5b58\u5728")
+            return
+
+        config = sub_data.get("config", {})
+        config["folo_cursor"] = cursor
+        folo_view = cursor_data.get("view")
+        if folo_view is not None:
+            config["folo_view"] = folo_view
+        folo_token = cursor_data.get("folo_token")
+        if folo_token:
+            config["folo_token"] = folo_token
+        config["custom_page_num"] = cursor_data.get("page_num", 1) + 1
+        sub_data["config"] = config
+
+        await redis_client.save_subscription_data(sub_id, sub_data)
+
+        result = await self._call_api("POST", f"/api/v1/subscriptions/{sub_id}/trigger")
+        if "detail" in result:
+            logger.error(f"\u4e0b\u4e00\u9875\u89e6\u53d1\u5931\u8d25 {sub_id}: {result}")
+        else:
+            logger.info(f"\u4e0b\u4e00\u9875\u89e6\u53d1\u6210\u529f {sub_id}, cursor={cursor}")
+
     async def _send_message(self, chat_id: str, text: str, sub_id: str = "",
                             source: str = "", telegraph_url: str = "",
                             style: str = "normal"):
@@ -270,23 +543,55 @@ class TelegramPolling:
             else:
                 logger.warning(f"轮询发送失败: {result}")
 
-    def _build_keyboard(self, sub_id: str, style: str = "normal") -> Dict:
-        """构建Inline键盘"""
+    def _build_keyboard(self, sub_id: str, style: str = "normal", is_folo: bool = False, page_identifier: str = "") -> Dict:
         buttons = []
         if sub_id:
             buttons.append([
-                {"text": "🔄 换风格", "callback_data": f"change_style:{sub_id}:{style}"},
-                {"text": "🖼 查看图片", "callback_data": f"show_images:{sub_id}"},
+                {"text": "\U0001f504 \u6362\u98ce\u683c", "callback_data": f"change_style:{sub_id}:{style}"},
+                {"text": "\U0001f5bc \u67e5\u770b\u56fe\u7247", "callback_data": f"show_images:{sub_id}"},
             ])
+            if is_folo:
+                folo_buttons = []
+                if page_identifier:
+                    folo_buttons.append(
+                        {"text": "\u23ed\ufe0f \u4e0b\u4e00\u9875", "callback_data": f"next_page:{sub_id}:{page_identifier}"},
+                    )
+                folo_buttons.append(
+                    {"text": "\u21a9\ufe0f \u64a4\u9500\u5df2\u8bfb", "callback_data": f"undo_read:{sub_id}"},
+                )
+                buttons.append(folo_buttons)
         return {"inline_keyboard": buttons}
 
-    async def _answer_callback(self, cq_id: str, text: str = ""):
+    async def _answer_callback(self, cq_id: str, text: Optional[str] = None):
         """回复callback query（显示提示）"""
+        payload = {"callback_query_id": cq_id}
+        if text:
+            payload["text"] = text
+            payload["show_alert"] = False
         url = f"https://api.telegram.org/bot{self.bot_token}/answerCallbackQuery"
-        async with self._session.post(url, json={
-            "callback_query_id": cq_id,
+        async with self._session.post(url, json=payload, timeout=10, proxy=settings.PROXY_URL) as resp:
+            await resp.json()
+
+    async def _edit_message(self, chat_id: int, message_id: int, text: str, remove_keyboard: bool = True):
+        """编辑已有消息，可选移除键盘"""
+        payload = {
+            "chat_id": chat_id,
+            "message_id": message_id,
             "text": text,
-            "show_alert": False,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        if remove_keyboard:
+            payload["reply_markup"] = {"inline_keyboard": []}
+        url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
+        async with self._session.post(url, json=payload, timeout=15, proxy=settings.PROXY_URL) as resp:
+            await resp.json()
+
+    async def _delete_message(self, chat_id, message_id):
+        url = f"https://api.telegram.org/bot{self.bot_token}/deleteMessage"
+        async with self._session.post(url, json={
+            "chat_id": chat_id,
+            "message_id": message_id,
         }, timeout=10, proxy=settings.PROXY_URL) as resp:
             await resp.json()
 
@@ -333,7 +638,14 @@ class TelegramPolling:
         if api_key:
             headers[settings.API_KEY_HEADER] = api_key
         async with self._session.request(method, url, json=body, headers=headers, timeout=30, proxy=settings.PROXY_URL) as resp:
-            return await resp.json()
+            # 204 No Content 等无body响应，返回空字典
+            text = await resp.text()
+            if not text:
+                return {}
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return {"detail": text}
 
     async def _register_commands(self):
         """注册 Bot 命令菜单（输入 / 时自动弹出）"""
@@ -432,11 +744,37 @@ class TelegramPolling:
         if not args:
             await self._send_text(chat_id, "\u7528\u6cd5\uff1a/delete &lt;\u8ba2\u9605ID&gt;")
             return
-        data = await self._call_api("DELETE", f"/api/v1/subscriptions/{args[0]}")
+        sub_id = args[0]
+        # 先查订阅名称用于显示
+        data = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
         if "detail" in data:
-            await self._send_text(chat_id, f"\u5220\u9664\u5931\u8d25: {data['detail']}")
+            await self._send_text(chat_id, f"\u67e5\u8be2\u5931\u8d25: {data['detail']}")
+            return
+        name = data.get("name", sub_id)
+        markup = {"inline_keyboard": [[
+            {"text": "\u2705 \u786e\u8ba4\u5220\u9664", "callback_data": f"delete_confirm:yes:{sub_id}"},
+            {"text": "\u274c \u53d6\u6d88", "callback_data": f"delete_confirm:no:{sub_id}"},
+        ]]}
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        async with self._session.post(url, json={
+            "chat_id": chat_id,
+            "text": f"\u786e\u5b9a\u8981\u5220\u9664\u8ba2\u9605 <b>{name}</b> \u5417\uff1f",
+            "parse_mode": "HTML",
+            "reply_markup": markup,
+            "disable_web_page_preview": True,
+        }, timeout=15, proxy=settings.PROXY_URL) as resp:
+            await resp.json()
+
+    async def _handle_delete_confirm(self, cq_id: str, chat_id: str, message_id: int, action: str = "", sub_id: str = ""):
+        if action == "yes":
+            data = await self._call_api("DELETE", f"/api/v1/subscriptions/{sub_id}")
+            if "detail" in data:
+                await self._edit_message(chat_id, message_id, f"\u5220\u9664\u5931\u8d25: {data['detail']}")
+            else:
+                await self._edit_message(chat_id, message_id, f"\u2705 \u5df2\u5220\u9664\u8ba2\u9605")
         else:
-            await self._send_text(chat_id, f"\u5df2\u5220\u9664: {args[0]}")
+            await self._edit_message(chat_id, message_id, f"\u5df2\u53d6\u6d88\u5220\u9664")
+        await self._answer_callback(cq_id)
 
     async def _cmd_retry(self, chat_id: int, args: list):
         if not args:
@@ -499,7 +837,7 @@ class TelegramPolling:
         """启动交互式创建订阅（一步步问参数）"""
         self._subscribe_sessions[chat_id] = {"step": "ask_name", "data": {}}
         await self._send_text(chat_id,
-            "<b>\u521b\u5efa\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 1/4\n\n"
+            "<b>\u521b\u5efa\u8ba2\u9605</b>\n\n"
             "\u8bf7\u8f93\u5165\u8ba2\u9605\u540d\u79f0\uff1a")
 
     async def _handle_subscribe_conversation(self, chat_id: int, text: str):
@@ -513,31 +851,43 @@ class TelegramPolling:
             session["data"]["name"] = text.strip()
             session["step"] = "ask_type"
             await self._send_text(chat_id,
-                "<b>\u521b\u5efa\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 2/4\n\n"
+                "<b>\u521b\u5efa\u8ba2\u9605</b>\n\n"
                 "\u8bf7\u8f93\u5165\u8ba2\u9605\u7c7b\u578b\uff1a\n"
                 "news  (\u65b0\u95fb\u8ba2\u9605\uff0c\u9ed8\u8ba4\u77e5\u4e4e\u70ed\u699c)\n"
+                "folo  (Folo RSS \u65f6\u95f4\u7ebf)\n"
                 "weather  (\u5929\u6c14)\n"
                 "stock  (\u80a1\u7968)\n"
                 "reminder  (\u63d0\u9192)\n"
                 "custom  (\u81ea\u5b9a\u4e49)\n\n"
-                "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-5")
+                "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-6")
 
         elif step == "ask_type":
-            type_map = {"1": "news", "2": "weather", "3": "stock", "4": "reminder", "5": "custom"}
+            type_map = {"1": "news", "2": "folo", "3": "weather", "4": "stock", "5": "reminder", "6": "custom"}
             t = type_map.get(text.strip(), text.strip().lower())
-            if t not in ("news", "weather", "stock", "reminder", "custom"):
-                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / weather / stock / reminder / custom")
+            if t not in ("news", "folo", "weather", "stock", "reminder", "custom"):
+                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / folo / weather / stock / reminder / custom")
                 return
             session["data"]["type"] = t
-            session["step"] = "ask_style"
-            await self._send_text(chat_id,
-                "<b>\u521b\u5efa\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 3/4\n\n"
-                "\u8bf7\u9009\u62e9 AI \u7b80\u62a5\u98ce\u683c\uff1a\n"
-                "normal \u2014 \u6807\u51c6\u7b80\u62a5\uff08\u9ed8\u8ba4\uff09\n"
-                "concise \u2014 \u6781\u7b80\u901f\u89c8\n"
-                "detailed \u2014 \u6df1\u5ea6\u5206\u6790\n"
-                "humorous \u2014 \u5e7d\u9ed8\u8bc4\u8bba\n\n"
-                "\u56de\u590d\u4e00\u4e2a\u98ce\u683c\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-4")
+            if t == "reminder":
+                # 提醒类型跳过AI风格选择（反正不走AI）
+                session["data"]["ai_style"] = "normal"
+                session["step"] = "ask_notification"
+                await self._send_text(chat_id,
+                    "<b>\u521b\u5efa\u8ba2\u9605</b>\n\n"
+                    "\u8bf7\u9009\u62e9\u901a\u77e5\u65b9\u5f0f\uff1a\n"
+                    "telegram \u2014 \u63a8\u9001\u5230\u6b64\u804a\u5929\uff08\u63a8\u8350\uff09\n"
+                    "webhook \u2014 HTTP \u56de\u8c03\n\n"
+                    "\u56de\u590d telegram \u6216 webhook\uff0c\u6216\u76f4\u63a5\u56de\u590d 1 \u6216 2")
+            else:
+                session["step"] = "ask_style"
+                await self._send_text(chat_id,
+                    "<b>\u521b\u5efa\u8ba2\u9605</b>\n\n"
+                    "\u8bf7\u9009\u62e9 AI \u7b80\u62a5\u98ce\u683c\uff1a\n"
+                    "normal \u2014 \u6807\u51c6\u7b80\u62a5\uff08\u9ed8\u8ba4\uff09\n"
+                    "concise \u2014 \u6781\u7b80\u901f\u89c8\n"
+                    "detailed \u2014 \u6df1\u5ea6\u5206\u6790\n"
+                    "humorous \u2014 \u5e7d\u9ed8\u8bc4\u8bba\n\n"
+                    "\u56de\u590d\u4e00\u4e2a\u98ce\u683c\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-4")
 
         elif step == "ask_style":
             style_map = {"1": "normal", "2": "concise", "3": "detailed", "4": "humorous"}
@@ -548,7 +898,7 @@ class TelegramPolling:
             session["data"]["ai_style"] = s
             session["step"] = "ask_notification"
             await self._send_text(chat_id,
-                "<b>\u521b\u5efa\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 4/4\n\n"
+                "<b>\u521b\u5efa\u8ba2\u9605</b>\n\n"
                 "\u8bf7\u9009\u62e9\u901a\u77e5\u65b9\u5f0f\uff1a\n"
                 "telegram \u2014 \u63a8\u9001\u5230\u6b64\u804a\u5929\uff08\u63a8\u8350\uff09\n"
                 "webhook \u2014 HTTP \u56de\u8c03\n\n"
@@ -561,26 +911,156 @@ class TelegramPolling:
                 await self._send_text(chat_id, "\u65e0\u6548\u9009\u62e9\uff0c\u8bf7\u56de\u590d\uff1atelegram \u6216 webhook")
                 return
             session["data"]["notification_method"] = n
-            # 所有参数收齐，调用 API 创建
-            body = {
-                "name": session["data"]["name"],
-                "type": session["data"]["type"],
-                "config": {"source": "zhihu_hotlist"} if session["data"]["type"] == "news" else {},
-                "notification_method": session["data"]["notification_method"],
-                "ai_style": session["data"]["ai_style"],
-            }
-            del self._subscribe_sessions[chat_id]
-            data = await self._call_api("POST", "/api/v1/subscriptions/", body)
-            if "detail" in data:
-                await self._send_text(chat_id, f"\u521b\u5efa\u5931\u8d25: {data['detail']}")
-            else:
-                sid = data["id"]
+
+            if session["data"].get("type") == "reminder":
+                session["step"] = "ask_reminder_message"
                 await self._send_text(chat_id,
-                    f"\u2705 <b>\u8ba2\u9605\u5df2\u521b\u5efa</b>\n\n"
-                    f"\u540d\u79f0: {body['name']}\n"
-                    f"\u7c7b\u578b: {body['type']}\n"
-                    f"\u98ce\u683c: {body['ai_style']}\n"
-                    f"\u901a\u77e5: {body['notification_method']}\n"
-                    f"ID: <code>{sid}</code>\n\n"
-                    f"/trigger {sid} \u89e6\u53d1\u6d4b\u8bd5\n"
-                    f"/list \u67e5\u770b\u5217\u8868")
+                    "<b>\u521b\u5efa\u63d0\u9192\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 5/6\n\n"
+                    "\u8bf7\u8f93\u5165\u63d0\u9192\u5185\u5bb9\uff1a\n"
+                    "\u4f8b\u5982\uff1a\u4e0b\u73ed\u53d6\u5feb\u9012\u3001\u660e\u5929\u5f00\u4f1a\u5e26\u7b14\u8bb0\u672c")
+                return
+
+            if session["data"].get("type") == "folo":
+                session["step"] = "ask_folo_view"
+                await self._send_text(chat_id,
+                    "<b>\u521b\u5efa Folo \u8ba2\u9605</b>\n\n"
+                    "\u8bf7\u9009\u62e9\u8ba2\u9605\u7684\u5185\u5bb9\u7c7b\u578b\uff1a\n"
+                    "all \u2014 \u5168\u90e8\uff08\u9ed8\u8ba4\uff09\n"
+                    "articles \u2014 \u6587\u7ae0\n"
+                    "social \u2014 \u793e\u4ea4\u52a8\u6001\n"
+                    "pictures \u2014 \u56fe\u7247\n"
+                    "videos \u2014 \u89c6\u9891\n"
+                    "audios \u2014 \u97f3\u9891\n"
+                    "notifications \u2014 \u901a\u77e5\n\n"
+                    "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-7")
+                return
+
+            await self._create_subscription(chat_id, session)
+
+        elif step == "ask_reminder_message":
+            session["data"]["reminder_message"] = text.strip()
+            session["step"] = "ask_reminder_schedule"
+            await self._send_text(chat_id,
+                "<b>\u521b\u5efa\u63d0\u9192\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 6/6\n\n"
+                "\u8bf7\u9009\u62e9\u89e6\u53d1\u65b9\u5f0f\uff1a\n"
+                "1 \u2014 \u624b\u52a8\u89e6\u53d1\uff08\u9700\u8981\u65f6\u7528 /trigger\uff09\n"
+                "2 \u2014 \u6bcf\u5929\u5b9a\u65f6\uff08\u6bcf\u5929\u56fa\u5b9a\u65f6\u95f4\u63a8\u9001\uff09\n"
+                "3 \u2014 \u81ea\u5b9a\u4e49 Cron\uff08\u7cbe\u786e\u63a7\u5236\u89e6\u53d1\u65f6\u95f4\uff09\n"
+                "4 \u2014 \u6307\u5b9a\u65f6\u95f4\u6267\u884c\u4e00\u6b21\uff08\u5230\u65f6\u95f4\u81ea\u52a8\u89e6\u53d1\uff09\n\n"
+                "\u56de\u590d 1\u30012\u30013 \u6216 4")
+
+        elif step == "ask_reminder_schedule":
+            choice = text.strip()
+            if choice == "1":
+                session["data"]["cron_expression"] = None
+                await self._create_subscription(chat_id, session)
+            elif choice == "2":
+                session["step"] = "ask_daily_time"
+                await self._send_text(chat_id,
+                    "\u8bf7\u8f93\u5165\u6bcf\u5929\u51e0\u70b9\u89e6\u53d1\uff1f\n"
+                    "\u683c\u5f0f\uff1aHH:MM\uff08\u4f8b\u5982 09:00\uff09")
+            elif choice == "3":
+                session["step"] = "ask_cron_expr"
+                await self._send_text(chat_id,
+                    "\u8bf7\u8f93\u5165 Cron \u8868\u8fbe\u5f0f\uff1a\n"
+                    "\u4f8b\u5982\uff1a30 9 * * 1-5 \u2014 \u5de5\u4f5c\u65e5 9:30\n"
+                    "\u5728\u7ebf\u751f\u6210\u5de5\u5177\uff1ahttps://crontab.guru")
+            elif choice == "4":
+                session["step"] = "ask_reminder_datetime"
+                await self._send_text(chat_id,
+                    "\u8bf7\u8f93\u5165\u6267\u884c\u65f6\u95f4\uff1a\n"
+                    "\u683c\u5f0f\uff1aMM-DD HH:MM\uff08\u4f8b\u5982 05-27 15:30\uff09\n"
+                    "\u4eca\u5929\u65e5\u671f\u4e3a\u5f53\u524d\u65e5\u671f\u7684\u5f53\u5e74")
+            else:
+                await self._send_text(chat_id, "\u65e0\u6548\u9009\u62e9\uff0c\u8bf7\u56de\u590d 1\u30012\u30013 \u6216 4")
+
+        elif step == "ask_daily_time":
+            import re
+            m = re.match(r"^(\d{1,2}):(\d{2})$", text.strip())
+            if not m:
+                await self._send_text(chat_id, "\u683c\u5f0f\u9519\u8bef\uff0c\u8bf7\u8f93\u5165 HH:MM\uff0c\u4f8b\u5982 09:00")
+                return
+            hour, minute = int(m.group(1)), int(m.group(2))
+            session["data"]["cron_expression"] = f"{minute} {hour} * * *"
+            await self._create_subscription(chat_id, session)
+
+        elif step == "ask_cron_expr":
+            session["data"]["cron_expression"] = text.strip()
+            await self._create_subscription(chat_id, session)
+
+        elif step == "ask_reminder_datetime":
+            import re
+            m = re.match(r"^(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})$", text.strip())
+            if not m:
+                await self._send_text(chat_id, "\u683c\u5f0f\u9519\u8bef\uff0c\u8bf7\u8f93\u5165 MM-DD HH:MM\uff0c\u4f8b\u5982 05-27 15:30")
+                return
+            month, day, hour, minute = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+            session["data"]["cron_expression"] = f"{minute} {hour} {day} {month} *"
+            session["data"]["reminder_once"] = True
+            await self._create_subscription(chat_id, session)
+
+        elif step == "ask_folo_view":
+            view_map = {
+                "1": "all", "2": "articles", "3": "social",
+                "4": "pictures", "5": "videos", "6": "audios", "7": "notifications",
+            }
+            v = view_map.get(text.strip(), text.strip().lower())
+            valid_views = ("all", "articles", "social", "pictures", "videos", "audios", "notifications")
+            if v not in valid_views:
+                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1aall / articles / social / pictures / videos / audios / notifications")
+                return
+            session["data"]["folo_view"] = v
+            session["step"] = "ask_folo_token"
+            await self._send_text(chat_id,
+                "<b>\u521b\u5efa Folo \u8ba2\u9605</b>\n\n"
+                "\u8bf7\u8f93\u5165 Folo Token\uff08\u767b\u5f55 app.folo.is \u540e\u4ece Cookie \u83b7\u53d6\uff09\uff1a\n"
+                "\u82e5\u4f7f\u7528\u670d\u52a1\u5668\u9ed8\u8ba4 Token\uff0c\u56de\u590d \u8df3\u8fc7 \u6216 skip")
+
+        elif step == "ask_folo_token":
+            token = text.strip()
+            if token.lower() not in ("\u8df3\u8fc7", "skip", "\u9ed8\u8ba4"):
+                session["data"]["folo_token"] = token
+            await self._create_subscription(chat_id, session)
+
+    async def _create_subscription(self, chat_id: int, session: dict):
+        """根据已收集的参数调用API创建订阅"""
+        body = {
+            "name": session["data"]["name"],
+            "type": session["data"]["type"],
+            "config": {"source": "zhihu_hotlist"} if session["data"]["type"] == "news" else {},
+            "notification_method": session["data"]["notification_method"],
+            "ai_style": session["data"]["ai_style"],
+        }
+        if session["data"].get("cron_expression"):
+            body["cron_expression"] = session["data"]["cron_expression"]
+        if session["data"].get("reminder_message"):
+            body["config"]["message"] = session["data"]["reminder_message"]
+        if session["data"].get("reminder_once"):
+            body["config"]["reminder_once"] = True
+        if session["data"].get("folo_view"):
+            body["config"]["folo_view"] = session["data"]["folo_view"]
+        if session["data"].get("folo_token"):
+            body["config"]["folo_token"] = session["data"]["folo_token"]
+        del self._subscribe_sessions[chat_id]
+        data = await self._call_api("POST", "/api/v1/subscriptions/", body)
+        if "detail" in data:
+            await self._send_text(chat_id, f"\u521b\u5efa\u5931\u8d25: {data['detail']}")
+        else:
+            sid = data["id"]
+            lines = [
+                f"\u2705 <b>\u8ba2\u9605\u5df2\u521b\u5efa</b>\n",
+                f"\u540d\u79f0: {body['name']}",
+                f"\u7c7b\u578b: {body['type']}",
+                f"\u98ce\u683c: {body['ai_style']}",
+                f"\u901a\u77e5: {body['notification_method']}",
+            ]
+            if session["data"].get("reminder_message"):
+                lines.append(f"\u63d0\u9192: {session['data']['reminder_message']}")
+            if session["data"].get("folo_view"):
+                lines.append(f"\u5185\u5bb9\u7c7b\u578b: {session['data']['folo_view']}")
+            if body.get("cron_expression"):
+                lines.append(f"\u5b9a\u65f6: {body['cron_expression']}")
+            lines.append(f"ID: <code>{sid}</code>\n")
+            lines.append(f"/trigger {sid} \u89e6\u53d1\u6d4b\u8bd5")
+            lines.append(f"/list \u67e5\u770b\u5217\u8868")
+            await self._send_text(chat_id, "\n".join(lines))
