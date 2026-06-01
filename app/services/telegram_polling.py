@@ -103,8 +103,6 @@ class TelegramPolling:
             action, *args = data.split(":", 2)
             if action == "change_style":
                 await self._handle_change_style(cq_id, chat_id, message_id, *args)
-            elif action == "show_images":
-                await self._handle_show_images(cq_id, chat_id, message_id, *args)
             elif action == "delete_confirm":
                 await self._handle_delete_confirm(cq_id, chat_id, message_id, *args)
             elif action == "undo_read":
@@ -229,68 +227,6 @@ class TelegramPolling:
                 logger.info(f"换风格成功 new_style={new_style} msg_id={message_id}")
             else:
                 logger.warning(f"换风格失败: {result}")
-
-    async def _handle_show_images(self, cq_id: str, chat_id: str, message_id: int, sub_id: str = ""):
-        await self._answer_callback(cq_id, "\u6b63\u5728\u52a0\u8f7d\u56fe\u7247...")
-
-        if not sub_id:
-            sub_id = (await self._get_last_sub_id()) or ""
-
-        history_ids = await redis_client.get_history_ids(subscription_id=sub_id, limit=1)
-        if not history_ids:
-            await self._answer_callback(cq_id, "\u672a\u627e\u5230\u5386\u53f2\u8bb0\u5f55")
-            await self._send_message(chat_id, "\u6ca1\u6709\u627e\u5230\u5386\u53f2\u8bb0\u5f55\u3002")
-            return
-
-        raw = await redis_client.get_history_item(history_ids[0])
-        if not raw:
-            await self._answer_callback(cq_id, "\u8bfb\u53d6\u5931\u8d25")
-            return
-
-        items = raw.get("items", [])
-        media: List[Dict] = []
-        for i, item in enumerate(items):
-            image = item.get("image", "")
-            if not image:
-                continue
-            title = item.get("title", "")
-            hot = item.get("hot", "")
-            url = item.get("url", "")
-            caption = f"<b>{i+1}. {title[:100]}</b>"
-            if hot:
-                caption += f"\n<code>{hot}</code>"
-            if url:
-                caption += f"\n<a href=\"{url}\">\u67e5\u770b\u8be6\u60c5</a>"
-            media.append({
-                "type": "photo",
-                "media": image,
-                "caption": caption[:1024],
-                "parse_mode": "HTML",
-            })
-            if len(media) >= 10:
-                break
-
-        if not media:
-            await self._send_message(chat_id, "\u6682\u65e0\u56fe\u7247\u53ef\u663e\u793a")
-            return
-
-        url = f"https://api.telegram.org/bot{self.bot_token}/sendMediaGroup"
-        try:
-            async with self._session.post(url, json={
-                "chat_id": chat_id,
-                "media": media,
-                "reply_to_message_id": message_id,
-            }, timeout=30, proxy=settings.PROXY_URL) as resp:
-                result = await resp.json()
-                if result.get("ok"):
-                    logger.info(f"\u76f8\u518c\u7ec4\u53d1\u9001\u6210\u529f msg_id={result['result'][0]['message_id']}: {sub_id}")
-                    await self._answer_callback(cq_id, f"\u5df2\u53d1\u9001 {len(media)} \u5f20\u56fe\u7247")
-                else:
-                    logger.error(f"\u76f8\u518c\u7ec4\u53d1\u9001\u5931\u8d25 {sub_id}: {result}")
-                    await self._answer_callback(cq_id, "\u53d1\u9001\u5931\u8d25")
-        except Exception as e:
-            logger.error(f"\u76f8\u518c\u7ec4\u8bf7\u6c42\u5931\u8d25: {e}")
-            await self._answer_callback(cq_id, "\u53d1\u9001\u5931\u8d25")
 
     # ------------------------------------------------------------------ #
     #  Folo undo-read callback handlers
@@ -592,7 +528,6 @@ class TelegramPolling:
         if sub_id:
             buttons.append([
                 {"text": "\U0001f504 \u6362\u98ce\u683c", "callback_data": f"change_style:{sub_id}:{style}"},
-                {"text": "\U0001f5bc \u67e5\u770b\u56fe\u7247", "callback_data": f"show_images:{sub_id}"},
             ])
             if is_folo:
                 folo_buttons = []

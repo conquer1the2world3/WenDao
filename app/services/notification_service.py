@@ -199,58 +199,11 @@ class NotificationService:
             bot_token, sub_id,
         )
 
-    async def _send_media_group(self, chat_id: str, bot_token: str, sub_id: str, items: list) -> dict:
-        media = []
-        has_hot = any(item.get("hot") for item in items)
-        for i, item in enumerate(items):
-            image = item.get("image", "")
-            if not image:
-                continue
-            title = item.get("title", "")
-            hot = item.get("hot", "")
-            url = item.get("url", "")
-            author = item.get("author", "")
-            feed_title = item.get("feed_title", "")
-            caption = f"<b>{i+1}. {title[:100]}</b>"
-            if hot:
-                caption += f"\n<code>{hot}</code>"
-            elif author or feed_title:
-                source_parts = [p for p in (author, feed_title) if p]
-                caption += f"\n<code>{' - '.join(source_parts)}</code>"
-            if url:
-                caption += f"\n<a href=\"{url}\">\u67e5\u770b\u8be6\u60c5</a>"
-            media.append({
-                "type": "photo",
-                "media": image,
-                "caption": caption[:1024],
-                "parse_mode": "HTML",
-            })
-            if len(media) >= 10:
-                break
-
-        if not media:
-            return {"success": False, "error": "\u65e0\u56fe\u7247\u53ef\u53d1\u9001"}
-
-        url = f"https://api.telegram.org/bot{bot_token}/sendMediaGroup"
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, json={"chat_id": chat_id, "media": media}, timeout=30, proxy=settings.PROXY_URL) as resp:
-                    result = await resp.json()
-                    if result.get("ok"):
-                        logger.info(f"Telegram\u76f8\u518c\u7ec4\u53d1\u9001\u6210\u529f msg_id={result['result'][0]['message_id']}: {sub_id}")
-                        return {"success": True, "count": len(media)}
-                    logger.error(f"Telegram\u76f8\u518c\u7ec4\u53d1\u9001\u5931\u8d25 {sub_id}: {result}")
-                    return {"success": False, "error": str(result)}
-        except Exception as e:
-            logger.error(f"Telegram\u76f8\u518c\u7ec4\u8bf7\u6c42\u5931\u8d25: {e}")
-            return {"success": False, "error": str(e)}
-
     def _build_inline_keyboard(self, sub_id: str, style: str = "normal", is_folo: bool = False, page_identifier: str = "") -> dict:
         buttons = []
         if sub_id:
             buttons.append([
                 {"text": "\U0001f504 \u6362\u98ce\u683c", "callback_data": f"change_style:{sub_id}:{style}"},
-                {"text": "\U0001f5bc \u67e5\u770b\u56fe\u7247", "callback_data": f"show_images:{sub_id}"},
             ])
             if is_folo:
                 folo_buttons = []

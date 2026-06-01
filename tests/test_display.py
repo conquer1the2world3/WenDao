@@ -62,7 +62,7 @@ class TestNotificationService:
     """Test notification flow restructuring."""
 
     def test_notification_keyboard_buttons(self):
-        """Verify _build_inline_keyboard returns exactly 2 buttons with correct callback_data."""
+        """Verify _build_inline_keyboard returns only the 换风格 button (view-images removed)."""
         svc = NotificationService()
         keyboard = svc._build_inline_keyboard("sub-123", "normal")
 
@@ -70,15 +70,13 @@ class TestNotificationService:
         rows = keyboard["inline_keyboard"]
         assert len(rows) == 1, f"Expected 1 row, got {len(rows)}"
         buttons = rows[0]
-        assert len(buttons) == 2, f"Expected 2 buttons, got {len(buttons)}"
+        assert len(buttons) == 1, f"Expected 1 button (change_style only), got {len(buttons)}"
 
-        # Button 1: 换风格
         assert buttons[0]["text"] == "🔄 换风格"
         assert buttons[0]["callback_data"] == "change_style:sub-123:normal"
 
-        # Button 2: 查看图片
-        assert buttons[1]["text"] == "🖼 查看图片"
-        assert buttons[1]["callback_data"] == "show_images:sub-123"
+        all_cb = [b["callback_data"] for row in rows for b in row]
+        assert not any("show_images" in cb for cb in all_cb), "view-images button must be gone"
 
     def test_notification_keyboard_no_sub_id(self):
         """Verify empty keyboard when sub_id is empty."""
@@ -118,43 +116,10 @@ class TestNotificationService:
                         "Telegraph URL found in keyboard, should be inline in text"
                     )
 
-    def test_notification_no_media_group_auto(self):
-        """Verify _send_telegram_notification no longer calls _send_media_group."""
+    def test_send_media_group_method_removed(self):
+        """Verify _send_media_group method is fully removed from NotificationService."""
         svc = NotificationService()
-        with patch.object(svc, "_send_summary_text", new_callable=AsyncMock) as mock_text, \
-             patch.object(svc, "_send_media_group", new_callable=AsyncMock) as mock_media, \
-             patch.object(svc, "_call_telegram_api", new_callable=AsyncMock) as mock_call, \
-             patch.object(svc, "_create_telegraph_page", new_callable=AsyncMock) as mock_telegraph:
-
-            mock_text.return_value = {"success": True, "message_id": 1}
-            mock_telegraph.return_value = "https://telegra.ph/test"
-            mock_call.return_value = {"success": True, "message_id": 1}
-
-            import asyncio
-            result = asyncio.run(svc._send_telegram_notification({
-                "type": "telegram",
-                "subscription_id": "sub-1",
-                "ai_style": "normal",
-                "data": {
-                    "items": [{"title": "Test", "hot": "100", "image": "https://example.com/img.jpg"}],
-                    "source": "测试",
-                    "total": 1,
-                    "ai_summary": "测试摘要",
-                },
-            }))
-
-            # _send_media_group should NOT have been called
-            mock_media.assert_not_called()
-            # _send_summary_text should have been called once
-            mock_text.assert_called_once()
-            # media_result should not be in the return dict
-            assert "media_result" not in result, "media_result still in return dict"
-
-    def test_notification_send_media_group_preserved(self):
-        """Verify _send_media_group still exists and is functional for callback use."""
-        svc = NotificationService()
-        assert hasattr(svc, "_send_media_group"), "_send_media_group was removed!"
-        assert callable(svc._send_media_group), "_send_media_group is not callable"
+        assert not hasattr(svc, "_send_media_group"), "_send_media_group should be deleted"
 
 
 class TestTelegramPolling:
@@ -172,12 +137,13 @@ class TestTelegramPolling:
         rows = keyboard["inline_keyboard"]
         assert len(rows) == 1, f"Expected 1 row, got {len(rows)}"
         buttons = rows[0]
-        assert len(buttons) == 2, f"Expected 2 buttons, got {len(buttons)}"
+        assert len(buttons) == 1, f"Expected 1 button (change_style only), got {len(buttons)}"
 
         assert buttons[0]["text"] == "🔄 换风格"
         assert buttons[0]["callback_data"] == "change_style:sub-456:detailed"
-        assert buttons[1]["text"] == "🖼 查看图片"
-        assert buttons[1]["callback_data"] == "show_images:sub-456"
+
+        all_cb = [b["callback_data"] for row in rows for b in row]
+        assert not any("show_images" in cb for cb in all_cb), "view-images button must be gone"
 
     @pytest.mark.asyncio
     async def test_polling_build_keyboard_no_sub_id(self):
@@ -211,59 +177,11 @@ class TestTelegramPolling:
         assert STYLE_CYCLE[next_idx] == "normal", "Style cycle should wrap to normal after concise"
 
     @pytest.mark.asyncio
-    async def test_polling_show_images_handler_called(self):
-        """Verify _handle_update recognizes show_images callback and routes to handler."""
+    async def test_show_images_handler_removed(self):
+        """Verify _handle_show_images is fully removed from TelegramPolling."""
         polling = TelegramPolling()
         polling.bot_token = "test:token"
-        polling._session = MagicMock()
-
-        # Spy on _handle_show_images
-        with patch.object(polling, "_handle_show_images", new_callable=AsyncMock) as mock_handler, \
-             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
-
-            await polling._handle_update({
-                "callback_query": {
-                    "id": "cq-1",
-                    "data": "show_images:sub-789",
-                    "message": {"chat": {"id": -100123}, "message_id": 101},
-                }
-            })
-
-            mock_handler.assert_called_once_with("cq-1", -100123, 101, "sub-789")
-
-    @pytest.mark.asyncio
-    async def test_polling_show_images_sends_media_group(self):
-        """Verify _handle_show_images calls sendMediaGroup with correct media payload."""
-        polling = TelegramPolling()
-        polling.bot_token = "test:token"
-        polling._session = MagicMock()
-
-        mock_items = [
-            {"title": "新闻1", "hot": "100", "image": "https://example.com/img1.jpg", "url": "https://example.com/1"},
-            {"title": "新闻2", "hot": "80", "image": "https://example.com/img2.jpg", "url": ""},
-        ]
-
-        with patch("app.services.telegram_polling.redis_client.get_history_ids", new_callable=AsyncMock) as mock_ids, \
-             patch("app.services.telegram_polling.redis_client.get_history_item", new_callable=AsyncMock) as mock_item, \
-             patch.object(polling, "_send_message", new_callable=AsyncMock) as mock_send, \
-             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
-
-            mock_ids.return_value = ["hist-1"]
-            mock_item.return_value = {"items": mock_items}
-
-            # Mock HTTP session POST
-            mock_resp = MagicMock()
-            mock_resp.__aenter__.return_value.json = AsyncMock(return_value={"ok": True, "result": [{"message_id": 1}]})
-            polling._session.post.return_value = mock_resp
-
-            await polling._handle_show_images("cq-1", -100123, 101, "sub-789")
-
-            # Should have called sendMediaGroup
-            polling._session.post.assert_called_once()
-            call_url = polling._session.post.call_args[0][0]
-            assert "sendMediaGroup" in call_url, f"Expected sendMediaGroup, got {call_url}"
-            call_json = polling._session.post.call_args[1]["json"]
-            assert len(call_json["media"]) == 2, f"Expected 2 media items, got {len(call_json['media'])}"
+        assert not hasattr(polling, "_handle_show_images"), "_handle_show_images should be deleted"
 
     @pytest.mark.asyncio
     async def test_polling_change_style_handler_routes(self):
@@ -324,7 +242,7 @@ class TestFoloPagination:
 
         rows = keyboard["inline_keyboard"]
         assert len(rows) == 1, f"Expected 1 row for non-folo, got {len(rows)}"
-        assert len(rows[0]) == 2, "Expected 2 standard buttons for non-folo"
+        assert len(rows[0]) == 1, "Expected 1 standard button (change_style only) for non-folo"
 
     @pytest.mark.asyncio
     async def test_polling_build_keyboard_folo_with_next_page(self):
