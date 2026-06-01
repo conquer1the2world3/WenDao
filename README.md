@@ -191,6 +191,8 @@ python3 -m pytest tests/ -v
 | `DEBUG` | true | 调试模式 |
 | `HOST` | 0.0.0.0 | 监听地址 |
 | `PORT` | 8000 | 监听端口 |
+| `FOLO_API_URL` | https://api.folo.is | Folo API 地址 |
+| `FOLO_TOKEN` | — | Folo Session Token（登录 app.folo.is 后从 Cookie 获取） |
 | `OPENAI_API_KEY` | — | Ollama/OpenAI API 密钥 |
 | `OPENAI_BASE_URL` | http://localhost:11434/v1/ | Ollama 端点 |
 | `OPENAI_MODEL` | deepseek-r1:14b | 模型名称 |
@@ -264,6 +266,25 @@ curl -X POST "http://localhost:8000/api/v1/subscriptions/" \
   }'
 ```
 
+### 创建 Folo 订阅
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/subscriptions/" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your_api_key_here" \
+  -d '{
+    "name": "我的 Folo 时间线",
+    "type": "folo",
+    "config": {
+      "folo_limit": 20
+    },
+    "notification_method": "telegram",
+    "ai_style": "normal"
+  }'
+```
+
+需要在 `.env` 中配置 `FOLO_TOKEN`，或通过 `config.folo_token` 在订阅创建时传入。
+
 ### 手动触发
 
 ```bash
@@ -304,13 +325,15 @@ curl -X POST "http://localhost:8000/api/v1/rag/query" \
 | `reminder` | 提醒订阅 | 接口预留 |
 | `monitoring` | 监控订阅 | 接口预留 |
 | `custom` | 自定义订阅 | 接口预留 |
+| `folo` | Folo RSS 时间线订阅 | 已实现 |
 
 ## 开发指南
 
 ### 添加新的数据源
 
-1. 在 `SubscriptionService` 中添加新的 `_process_xxx_subscription()` 方法
-2. 在 `process_subscription()` 的路由分支中注册新的类型
+1. 在 `ContentFetcher` 中添加 `fetch_xxx()` 数据抓取方法
+2. 在 `SubscriptionService` 中添加新的 `_process_xxx_subscription()` 方法
+3. 在 `process_subscription()` 的路由分支中注册新的类型
 
 ### 添加新的 AI 风格
 
