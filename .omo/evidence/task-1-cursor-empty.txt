@@ -1,0 +1,4 @@
+QA Scenario 2: fetch_folo_timeline empty data returns next_cursor=None
+Tool: python3 -c unittest.mock
+Result: PASS - empty data returns next_cursor=None, count=0
+

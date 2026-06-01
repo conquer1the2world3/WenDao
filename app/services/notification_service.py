@@ -8,6 +8,7 @@ import json
 
 from app.core.config import settings
 from app.core.redis_client import redis_client
+from app.services.ai_service import _strip_markdown
 from app.services.rag_service import rag_service
 
 logger = logging.getLogger(__name__)
@@ -99,13 +100,30 @@ class NotificationService:
             return {"success": False, "error": f"Telegram\u901a\u77e5\u53d1\u9001\u5931\u8d25: {str(e)}", "message_ids": [], "telegraph_url": None}
 
     async def _send_summary_text(self, chat_id: str, bot_token: str, sub_id: str, source: str, total: int, ai_summary: str, telegraph_url: str, style: str = "normal") -> dict:
-        lines = [f"\U0001f4ec <b>{source}</b>"]
+        ai_summary = _strip_markdown(ai_summary)
+        header = f"\U0001f4ec <b>{source}</b>"
+        footer_lines = [f"\U0001f4ca <b>{total}</b> \u6761\u70ed\u95e8\u8bdd\u9898"]
+        if telegraph_url:
+            footer_lines.append(f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
+        footer = "\n".join(footer_lines)
+
+        lines = [header]
         if ai_summary:
             lines.append(f"\n{ai_summary}")
-        lines.append(f"\n\U0001f4ca <b>{total}</b> \u6761\u70ed\u95e8\u8bdd\u9898")
-        if telegraph_url:
-            lines.append(f"\n\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
+        lines.append(f"\n{footer}")
         text = "\n".join(lines)
+
+        # Smart truncation: keep footer intact when text exceeds Telegram's 4096 limit
+        if len(text) > 4096:
+            overhead = len(header) + len(footer) + 2  # +2 for \n separators
+            max_summary_len = 4096 - overhead - 10  # 10-char safety buffer
+            if max_summary_len > 50:
+                ai_summary = ai_summary[:max_summary_len]
+                lines = [header, f"\n{ai_summary}", f"\n{footer}"]
+                text = "\n".join(lines)
+            else:
+                text = text[:4096]  # fallback: hard truncate
+
         markup = self._build_inline_keyboard(sub_id, style)
         return await self._call_telegram_api(
             {"chat_id": chat_id, "text": text[:4096], "parse_mode": "HTML", "disable_web_page_preview": True, "reply_markup": markup},
@@ -141,7 +159,7 @@ class NotificationService:
         url = f"https://api.telegram.org/bot{bot_token}/sendMediaGroup"
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json={"chat_id": chat_id, "media": media}, timeout=30) as resp:
+                async with session.post(url, json={"chat_id": chat_id, "media": media}, timeout=30, proxy=settings.PROXY_URL) as resp:
                     result = await resp.json()
                     if result.get("ok"):
                         logger.info(f"Telegram\u76f8\u518c\u7ec4\u53d1\u9001\u6210\u529f msg_id={result['result'][0]['message_id']}: {sub_id}")
@@ -165,7 +183,7 @@ class NotificationService:
         try:
             url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload, timeout=15) as resp:
+                async with session.post(url, json=payload, timeout=15, proxy=settings.PROXY_URL) as resp:
                     result = await resp.json()
                     if result.get("ok"):
                         msg_id = result["result"]["message_id"]
@@ -184,6 +202,7 @@ class NotificationService:
                     "https://api.telegra.ph/createAccount",
                     json={"short_name": "AI_SubAssistant", "author_name": "AI\u8ba2\u9605\u52a9\u624b"},
                     timeout=10,
+                    proxy=settings.PROXY_URL,
                 )
                 acct = await acct_resp.json()
                 if not acct.get("ok"):
@@ -234,6 +253,7 @@ class NotificationService:
                         "content": json.dumps(nodes, ensure_ascii=False),
                     },
                     timeout=15,
+                    proxy=settings.PROXY_URL,
                 )
                 page = await page_resp.json()
                 if page.get("ok"):

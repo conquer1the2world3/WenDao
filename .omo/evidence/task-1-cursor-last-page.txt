@@ -1,0 +1,4 @@
+QA Scenario 3: fetch_folo_timeline fewer items than limit returns next_cursor=None
+Tool: python3 -c unittest.mock
+Result: PASS - 3 items vs limit=50 returns next_cursor=None (no more pages)
+

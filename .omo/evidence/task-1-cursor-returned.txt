@@ -1,0 +1,4 @@
+QA Scenario 1: fetch_folo_timeline with cursor returns next_cursor
+Tool: python3 -c unittest.mock
+Result: PASS - next_cursor returned from last item publishedAt, pageParam sent in payload
+

@@ -1,0 +1,4 @@
+QA Scenario 5: _process_folo_subscription without cursor works
+Tool: python3 -c unittest.mock
+Result: PASS - first page without cursor works, success=True
+

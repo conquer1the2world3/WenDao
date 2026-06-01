@@ -4,7 +4,7 @@ from typing import Dict, Any
 
 from app.core.redis_client import redis_client
 from app.models.subscription import Subscription, SubscriptionStatus
-from app.services.content_fetcher import ContentFetcher
+from app.services.content_fetcher import ContentFetcher, normalize_folo_view
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +86,8 @@ class SubscriptionService:
                 result = await self._process_reminder_subscription(subscription_data)
             elif subscription_type == "monitoring":
                 result = await self._process_monitoring_subscription(subscription_data)
+            elif subscription_type == "folo":
+                result = await self._process_folo_subscription(subscription_data)
             else:
                 result = await self._process_custom_subscription(subscription_data)
             
@@ -132,6 +134,64 @@ class SubscriptionService:
             "error": result.get("error", "抓取失败"),
         }
     
+    FOLO_VIEW_CATEGORY = {
+        0: "article",
+        1: "social",
+        4: "audio",
+        5: "notification",
+    }
+
+    async def _process_folo_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """处理 Folo 订阅"""
+        config = data.get("config", {})
+        token = config.get("folo_token") or None
+        folo_view_raw = config.get("folo_view")
+        folo_view = normalize_folo_view(folo_view_raw)
+        view_category = self.FOLO_VIEW_CATEGORY.get(folo_view, "default")
+        cursor = config.get("cursor")  # 来自分页的 cursor，可选
+
+        # 分页模式：统一 page_size=50，覆盖 view-specific limit
+        limit = 50
+        unread_only = True
+
+        result = await self.content_fetcher.fetch_folo_timeline(
+            token=token, limit=limit, view=folo_view, unread_only=unread_only,
+            cursor=cursor,
+        )
+        if result.get("success"):
+            items = result.get("items", [])
+            next_cursor = result.get("next_cursor")
+            source_name = data.get("name", "Folo 时间线")
+            display_list = []
+            for i, item in enumerate(items):
+                title = item.get("title", "")
+                if len(title) > 80:
+                    title = title[:80] + "..."
+                author = item.get("author", "")
+                if author:
+                    display_list.append(f"{i+1}. {title} ({author})")
+                else:
+                    display_list.append(f"{i+1}. {title}")
+            return {
+                "success": True,
+                "needs_notification": True,
+                "data": {
+                    "source": source_name,
+                    "total": len(items),
+                    "items": items,
+                    "summary": "\n".join(display_list),
+                    "folo_view": folo_view,
+                    "folo_view_category": view_category,
+                    "folo_cursor": cursor,
+                    "folo_next_cursor": next_cursor,
+                }
+            }
+        return {
+            "success": False,
+            "needs_notification": False,
+            "error": result.get("error", "抓取失败"),
+        }
+
     async def _process_weather_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """处理天气订阅"""
         await asyncio.sleep(1)
@@ -158,13 +218,16 @@ class SubscriptionService:
     
     async def _process_reminder_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """处理提醒订阅"""
-        await asyncio.sleep(1)
+        reminder_msg = data.get("config", {}).get("message", "提醒事项")
         return {
             "success": True,
             "needs_notification": True,
             "data": {
-                "message": "提醒订阅处理完成",
-                "reminder": data.get("config", {}).get("message", "默认提醒")
+                "source": "⏰ 提醒",
+                "total": 1,
+                "items": [{"title": reminder_msg, "summary": "", "image": ""}],
+                "summary": reminder_msg,
+                "reminder_message": reminder_msg,
             }
         }
     

@@ -27,6 +27,8 @@ class TelegramPolling:
         self._running = False
         self._offset = 0
         self._session: Optional[aiohttp.ClientSession] = None
+        # {chat_id: {"step": str, "data": dict}} — 交互式创建订阅的会话状态
+        self._subscribe_sessions: Dict[int, Dict] = {}
 
     async def start(self):
         if not self.bot_token:
@@ -70,10 +72,16 @@ class TelegramPolling:
 
     async def _handle_update(self, update: Dict[str, Any]):
         msg = update.get("message")
-        if msg and msg.get("text", "").startswith("/"):
+        if msg:
             chat_id = msg.get("chat", {}).get("id", self.chat_id)
-            await self._handle_command(chat_id, msg["text"])
-            return
+            text = msg.get("text", "")
+            if text.startswith("/"):
+                await self._handle_command(chat_id, text)
+                return
+            # 非命令文字 → 检查是否有进行中的交互
+            if chat_id in self._subscribe_sessions:
+                await self._handle_subscribe_conversation(chat_id, text)
+                return
 
         cq = update.get("callback_query")
         if not cq:
@@ -488,20 +496,91 @@ class TelegramPolling:
         await self._send_text(chat_id, "\n".join(lines))
 
     async def _cmd_subscribe(self, chat_id: int, args: list):
-        if not args:
-            await self._send_text(chat_id, "\u7528\u6cd5\uff1a/subscribe &lt;\u540d\u79f0&gt;\n\u521b\u5efa\u4e00\u4e2a news \u7c7b\u578b\u7684\u8ba2\u9605\uff0c\u9ed8\u8ba4\u4f7f\u7528 Telegram \u901a\u77e5\u3002")
+        """启动交互式创建订阅（一步步问参数）"""
+        self._subscribe_sessions[chat_id] = {"step": "ask_name", "data": {}}
+        await self._send_text(chat_id,
+            "<b>\u521b\u5efa\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 1/4\n\n"
+            "\u8bf7\u8f93\u5165\u8ba2\u9605\u540d\u79f0\uff1a")
+
+    async def _handle_subscribe_conversation(self, chat_id: int, text: str):
+        session = self._subscribe_sessions.get(chat_id)
+        if not session:
             return
-        name = " ".join(args)
-        body = {
-            "name": name,
-            "type": "news",
-            "config": {"source": "zhihu_hotlist"},
-            "notification_method": "telegram",
-            "ai_style": "normal",
-        }
-        data = await self._call_api("POST", "/api/v1/subscriptions/", body)
-        if "detail" in data:
-            await self._send_text(chat_id, f"\u521b\u5efa\u5931\u8d25: {data['detail']}")
-        else:
-            sid = data.get("id", "")[:8]
-            await self._send_text(chat_id, f"\u5df2\u521b\u5efa: <b>{name}</b>\nID: {sid}\n\n/\u89e6\u53d1 {sid} \u6765\u6d4b\u8bd5")
+
+        step = session["step"]
+
+        if step == "ask_name":
+            session["data"]["name"] = text.strip()
+            session["step"] = "ask_type"
+            await self._send_text(chat_id,
+                "<b>\u521b\u5efa\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 2/4\n\n"
+                "\u8bf7\u8f93\u5165\u8ba2\u9605\u7c7b\u578b\uff1a\n"
+                "news  (\u65b0\u95fb\u8ba2\u9605\uff0c\u9ed8\u8ba4\u77e5\u4e4e\u70ed\u699c)\n"
+                "weather  (\u5929\u6c14)\n"
+                "stock  (\u80a1\u7968)\n"
+                "reminder  (\u63d0\u9192)\n"
+                "custom  (\u81ea\u5b9a\u4e49)\n\n"
+                "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-5")
+
+        elif step == "ask_type":
+            type_map = {"1": "news", "2": "weather", "3": "stock", "4": "reminder", "5": "custom"}
+            t = type_map.get(text.strip(), text.strip().lower())
+            if t not in ("news", "weather", "stock", "reminder", "custom"):
+                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / weather / stock / reminder / custom")
+                return
+            session["data"]["type"] = t
+            session["step"] = "ask_style"
+            await self._send_text(chat_id,
+                "<b>\u521b\u5efa\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 3/4\n\n"
+                "\u8bf7\u9009\u62e9 AI \u7b80\u62a5\u98ce\u683c\uff1a\n"
+                "normal \u2014 \u6807\u51c6\u7b80\u62a5\uff08\u9ed8\u8ba4\uff09\n"
+                "concise \u2014 \u6781\u7b80\u901f\u89c8\n"
+                "detailed \u2014 \u6df1\u5ea6\u5206\u6790\n"
+                "humorous \u2014 \u5e7d\u9ed8\u8bc4\u8bba\n\n"
+                "\u56de\u590d\u4e00\u4e2a\u98ce\u683c\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-4")
+
+        elif step == "ask_style":
+            style_map = {"1": "normal", "2": "concise", "3": "detailed", "4": "humorous"}
+            s = style_map.get(text.strip(), text.strip().lower())
+            if s not in ("normal", "concise", "detailed", "humorous"):
+                await self._send_text(chat_id, "\u65e0\u6548\u98ce\u683c\uff0c\u8bf7\u56de\u590d\uff1anormal / concise / detailed / humorous")
+                return
+            session["data"]["ai_style"] = s
+            session["step"] = "ask_notification"
+            await self._send_text(chat_id,
+                "<b>\u521b\u5efa\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 4/4\n\n"
+                "\u8bf7\u9009\u62e9\u901a\u77e5\u65b9\u5f0f\uff1a\n"
+                "telegram \u2014 \u63a8\u9001\u5230\u6b64\u804a\u5929\uff08\u63a8\u8350\uff09\n"
+                "webhook \u2014 HTTP \u56de\u8c03\n\n"
+                "\u56de\u590d telegram \u6216 webhook\uff0c\u6216\u76f4\u63a5\u56de\u590d 1 \u6216 2")
+
+        elif step == "ask_notification":
+            noti_map = {"1": "telegram", "2": "webhook"}
+            n = noti_map.get(text.strip(), text.strip().lower())
+            if n not in ("telegram", "webhook"):
+                await self._send_text(chat_id, "\u65e0\u6548\u9009\u62e9\uff0c\u8bf7\u56de\u590d\uff1atelegram \u6216 webhook")
+                return
+            session["data"]["notification_method"] = n
+            # 所有参数收齐，调用 API 创建
+            body = {
+                "name": session["data"]["name"],
+                "type": session["data"]["type"],
+                "config": {"source": "zhihu_hotlist"} if session["data"]["type"] == "news" else {},
+                "notification_method": session["data"]["notification_method"],
+                "ai_style": session["data"]["ai_style"],
+            }
+            del self._subscribe_sessions[chat_id]
+            data = await self._call_api("POST", "/api/v1/subscriptions/", body)
+            if "detail" in data:
+                await self._send_text(chat_id, f"\u521b\u5efa\u5931\u8d25: {data['detail']}")
+            else:
+                sid = data["id"]
+                await self._send_text(chat_id,
+                    f"\u2705 <b>\u8ba2\u9605\u5df2\u521b\u5efa</b>\n\n"
+                    f"\u540d\u79f0: {body['name']}\n"
+                    f"\u7c7b\u578b: {body['type']}\n"
+                    f"\u98ce\u683c: {body['ai_style']}\n"
+                    f"\u901a\u77e5: {body['notification_method']}\n"
+                    f"ID: <code>{sid}</code>\n\n"
+                    f"/trigger {sid} \u89e6\u53d1\u6d4b\u8bd5\n"
+                    f"/list \u67e5\u770b\u5217\u8868")
