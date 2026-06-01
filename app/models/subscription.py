@@ -24,9 +24,11 @@ class SubscriptionType(str, Enum):
     REMINDER = "reminder"           # 提醒
     DATA_SYNC = "data_sync"         # 数据同步
     MONITORING = "monitoring"       # 监控
+    FOLO = "folo"                   # Folo RSS 订阅
 
 class NotificationMethod(str, Enum):
     """通知方式"""
+    TELEGRAM = "telegram"
     WEBHOOK = "webhook"
     EMAIL = "email"
     SMS = "sms"

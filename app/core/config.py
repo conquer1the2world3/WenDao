@@ -40,6 +40,10 @@ class Settings(BaseSettings):
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
 
+    # Folo 数据源配置
+    FOLO_API_URL: str = "https://api.folo.is"
+    FOLO_TOKEN: str = ""
+
     # 代理配置（用于 aiohttp 外部 API 调用）
     PROXY_URL: Optional[str] = Field(
         default_factory=lambda: os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")

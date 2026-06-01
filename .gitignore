@@ -27,3 +27,9 @@ Thumbs.db
 
 # Docker
 data/
+
+# Redis dump
+dump.rdb
+
+# OpenCode workspace state
+.omo/

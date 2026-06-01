@@ -14,6 +14,7 @@ class SubscriptionTypeEnum(str, Enum):
     REMINDER = "reminder"
     DATA_SYNC = "data_sync"
     MONITORING = "monitoring"
+    FOLO = "folo"
 
 class SubscriptionStatusEnum(str, Enum):
     """订阅状态枚举（Pydantic版本）"""
@@ -28,6 +29,7 @@ class SubscriptionStatusEnum(str, Enum):
 
 class NotificationMethodEnum(str, Enum):
     """通知方式枚举（Pydantic版本）"""
+    TELEGRAM = "telegram"
     WEBHOOK = "webhook"
     EMAIL = "email"
     SMS = "sms"
