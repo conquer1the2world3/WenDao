@@ -150,8 +150,7 @@ class SubscriptionService:
         view_category = self.FOLO_VIEW_CATEGORY.get(folo_view, "default")
         cursor = config.get("cursor")  # 来自分页的 cursor，可选
 
-        # 分页模式：统一 page_size=50，覆盖 view-specific limit
-        limit = 50
+        limit = 5 if view_category == "article" else 50
         unread_only = True
 
         result = await self.content_fetcher.fetch_folo_timeline(

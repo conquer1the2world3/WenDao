@@ -1044,3 +1044,56 @@ class TestAIForcedChinese:
         content = result.get("content", "")
         assert "Today's" not in content, f"Fallback must NOT use English 'Today's', got: {content}"
         assert "\u4eca\u65e5" in content, f"Fallback should use Chinese 今日, got: {content}"
+
+
+class TestFoloFetchLimit:
+    """Folo article view fetches 5 items; other views fetch 50."""
+
+    @pytest.mark.asyncio
+    async def test_article_view_fetches_five(self):
+        from app.services.subscription_service import SubscriptionService
+
+        svc = SubscriptionService()
+        data = {"config": {"folo_view": "article"}, "name": "My Articles"}
+
+        with patch.object(
+            svc.content_fetcher, "fetch_folo_timeline", new_callable=AsyncMock
+        ) as mock_fetch:
+            mock_fetch.return_value = {"success": True, "items": [], "next_cursor": None}
+            await svc._process_folo_subscription(data)
+
+        assert mock_fetch.await_args.kwargs["limit"] == 5, (
+            f"Article view must fetch 5, got {mock_fetch.await_args.kwargs['limit']}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_social_view_fetches_fifty(self):
+        from app.services.subscription_service import SubscriptionService
+
+        svc = SubscriptionService()
+        data = {"config": {"folo_view": "social_media"}, "name": "My Social"}
+
+        with patch.object(
+            svc.content_fetcher, "fetch_folo_timeline", new_callable=AsyncMock
+        ) as mock_fetch:
+            mock_fetch.return_value = {"success": True, "items": [], "next_cursor": None}
+            await svc._process_folo_subscription(data)
+
+        assert mock_fetch.await_args.kwargs["limit"] == 50, (
+            f"Social view must fetch 50, got {mock_fetch.await_args.kwargs['limit']}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_default_view_fetches_fifty(self):
+        from app.services.subscription_service import SubscriptionService
+
+        svc = SubscriptionService()
+        data = {"config": {}, "name": "Default"}
+
+        with patch.object(
+            svc.content_fetcher, "fetch_folo_timeline", new_callable=AsyncMock
+        ) as mock_fetch:
+            mock_fetch.return_value = {"success": True, "items": [], "next_cursor": None}
+            await svc._process_folo_subscription(data)
+
+        assert mock_fetch.await_args.kwargs["limit"] == 50
