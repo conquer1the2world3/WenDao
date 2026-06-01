@@ -213,10 +213,13 @@ async def mark_folo_read(entry_ids: list, token: Optional[str] = None) -> bool:
         return False
 
 
-async def mark_folo_unread(entry_id: str, token: Optional[str] = None) -> bool:
-    """标记 Folo 条目为未读 (DELETE /reads)"""
+async def mark_folo_unread(entry_ids: list, token: Optional[str] = None) -> bool:
+    """批量标记 Folo 条目为未读 (DELETE /reads)
+
+    一次性提交整个 entryIds 列表，避免逐条调用导致 20+ 请求卡死 bot。
+    """
     folo_token = token or settings.FOLO_TOKEN
-    if not folo_token or not entry_id:
+    if not folo_token or not entry_ids:
         return False
     try:
         import aiohttp
@@ -227,14 +230,14 @@ async def mark_folo_unread(entry_id: str, token: Optional[str] = None) -> bool:
             "Content-Type": "application/json",
         }
         async with aiohttp.ClientSession() as session:
-            async with session.request("DELETE", url, json={"entryId": entry_id}, headers=headers,
+            async with session.request("DELETE", url, json={"entryIds": entry_ids}, headers=headers,
                                        timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status == 200:
-                    logger.info(f"Folo 标记未读成功: {entry_id}")
+                    logger.info(f"Folo 批量标记未读成功: {len(entry_ids)} 条")
                     return True
                 text = await resp.text()
-                logger.warning(f"Folo 标记未读失败: {resp.status} {text[:200]}")
+                logger.warning(f"Folo 批量标记未读失败: {resp.status} {text[:200]}")
                 return False
     except Exception as e:
-        logger.warning(f"Folo 标记未读异常: {e}")
+        logger.warning(f"Folo 批量标记未读异常: {e}")
         return False

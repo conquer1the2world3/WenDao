@@ -441,11 +441,9 @@ class TelegramPolling:
             await self._answer_callback(cq_id, "\u8bf7\u81f3\u5c11\u9009\u62e9\u4e00\u9879")
             return
 
-        success_count = 0
-        for entry in selected_entries:
-            ok = await mark_folo_unread(entry["id"])
-            if ok:
-                success_count += 1
+        entry_ids = [entry["id"] for entry in selected_entries]
+        ok = await mark_folo_unread(entry_ids)
+        success_count = len(entry_ids) if ok else 0
 
         orig_msg_id = session.get("orig_msg_id")
         sub_id = session.get("sub_id")

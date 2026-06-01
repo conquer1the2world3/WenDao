@@ -362,6 +362,119 @@ class TestFoloPagination:
             mock_handler.assert_called_once_with("cq-next", -100123, 303, "sub-folo", "99999")
 
 
+class TestFoloUndoReadBatching:
+    """Regression test: confirm_undo must batch N entries into ONE Folo API call.
+
+    Previously the handler looped and called mark_folo_unread() per entry, which
+    caused the bot to freeze when the user selected many items (e.g. 20).
+    """
+
+    @staticmethod
+    def _patched_redis_client(session):
+        """Build a fully-mocked redis_client covering all calls in _handle_confirm_undo."""
+        mock_rc = MagicMock()
+        mock_rc.get_cache = AsyncMock(return_value=session)
+        mock_rc.set_cache = AsyncMock()
+        mock_rc.redis.delete = AsyncMock()
+        return mock_rc
+
+    @pytest.mark.asyncio
+    async def test_confirm_undo_calls_mark_unread_exactly_once(self):
+        """Selecting 3 entries must result in a single batched API call."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._session = MagicMock()
+
+        entries = [
+            {"id": "entry-1", "title": "A"},
+            {"id": "entry-2", "title": "B"},
+            {"id": "entry-3", "title": "C"},
+        ]
+        session = {
+            "entries": entries,
+            "selected": [True, True, True],
+            "sub_id": "sub-folo",
+            "orig_msg_id": 100,
+        }
+        mock_rc = self._patched_redis_client(session)
+
+        with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch(
+                 "app.services.telegram_polling.mark_folo_unread",
+                 new_callable=AsyncMock,
+                 return_value=True,
+             ) as mock_unread, \
+             patch.object(polling, "_delete_message", new_callable=AsyncMock), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
+
+            await polling._handle_confirm_undo("cq-1", -100123, 999)
+
+        mock_unread.assert_awaited_once()
+        call_args = mock_unread.await_args
+        assert call_args.args[0] == ["entry-1", "entry-2", "entry-3"], (
+            f"Expected all 3 IDs in single batch call, got {call_args.args[0]}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_confirm_undo_batched_with_twenty_entries(self):
+        """Stress: 20 selected entries must STILL be exactly 1 API call."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._session = MagicMock()
+
+        entries = [{"id": f"e{i}", "title": f"T{i}"} for i in range(20)]
+        session = {
+            "entries": entries,
+            "selected": [True] * 20,
+            "sub_id": "sub-folo",
+            "orig_msg_id": 100,
+        }
+        mock_rc = self._patched_redis_client(session)
+
+        with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch(
+                 "app.services.telegram_polling.mark_folo_unread",
+                 new_callable=AsyncMock,
+                 return_value=True,
+             ) as mock_unread, \
+             patch.object(polling, "_delete_message", new_callable=AsyncMock), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
+
+            await polling._handle_confirm_undo("cq-2", -100123, 999)
+
+        assert mock_unread.await_count == 1, (
+            f"Expected 1 batched call for 20 entries, got {mock_unread.await_count}"
+        )
+        assert mock_unread.await_args.args[0] == [f"e{i}" for i in range(20)]
+
+    @pytest.mark.asyncio
+    async def test_confirm_undo_empty_selection_does_not_call(self):
+        """No selection → no API call (guards against accidental writes)."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._session = MagicMock()
+
+        session = {
+            "entries": [{"id": "e1"}, {"id": "e2"}],
+            "selected": [False, False],
+            "sub_id": "sub-folo",
+            "orig_msg_id": 100,
+        }
+        mock_rc = self._patched_redis_client(session)
+
+        with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch(
+                 "app.services.telegram_polling.mark_folo_unread",
+                 new_callable=AsyncMock,
+             ) as mock_unread, \
+             patch.object(polling, "_delete_message", new_callable=AsyncMock), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
+
+            await polling._handle_confirm_undo("cq-3", -100123, 999)
+
+        mock_unread.assert_not_awaited()
+
+
 class TestFoloSubscribeConversation:
     """Tests for the interactive Folo subscription creation flow."""
 
