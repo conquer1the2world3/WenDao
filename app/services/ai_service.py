@@ -97,10 +97,10 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "\n"
             "😏 今日槽点：一句犀利的整体吐槽（30字内）\n"
             "\n"
-            "🔥 热评时间：\n"
+            "🔥 热评（3条）：\n"
             "\n"
             "1. 「标题」（热度值）\n"
-            "   趣味点评：一句角度清奇的调侃或犀利点评\n"
+            "   趣味点评：角度清奇的调侃\n"
             "\n"
             "2. 「标题」（热度值）\n"
             "   趣味点评：同上\n"
@@ -233,6 +233,190 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
+    "article": {
+        "zh": {
+            "base_prompt": (
+                "你是一个文章摘要助手。以下是你订阅的最新文章列表，包含标题、作者、来源和摘要。\n"
+                "请通读所有文章，{style_instruction}\n\n"
+                "{data_str}\n\n"
+                "严格约束：\n"
+                "• 所有引用的标题必须来自上面数据，不得编造\n"
+                "• {style_constraint}\n"
+                "• 使用纯文本格式，不要Markdown标记语法"
+            ),
+            "styles": {
+                "concise": {"instruction": "用一句语概括每篇文章的核心内容，输出极简速览。", "constraint": "总字数不超过150字", "temperature": 0.3, "max_tokens": 600},
+                "normal": {"instruction": "生成一份标准简报，列出每篇文章的标题、来源和核心要点。", "constraint": "总字数不超过300字", "temperature": 0.4, "max_tokens": 800},
+                "detailed": {"instruction": "做深度解读，分析每篇文章的背景、关键洞察和延伸思考。", "constraint": "每条解读不少于50字，总字数不超过600字", "temperature": 0.5, "max_tokens": 1200},
+                "humorous": {"instruction": "用风趣幽默的口吻点评这批文章，角度要清奇。", "constraint": "不要过于刻薄或低俗，总字数不超过300字", "temperature": 0.7, "max_tokens": 1000},
+            },
+        },
+        "en": {
+            "base_prompt": (
+                "You are an article summary assistant. Below are the latest subscribed articles with titles, authors, sources, and summaries.\n"
+                "Read through all articles. {style_instruction}\n\n"
+                "{data_str}\n\n"
+                "Strict rules:\n"
+                "• ALL quoted titles must come from the data below, do NOT fabricate\n"
+                "• {style_constraint}\n"
+                "• Use plain text only, no Markdown"
+            ),
+            "styles": {
+                "concise": {"instruction": "Summarize each article in one sentence for a minimal scan.", "constraint": "Keep under 150 words total", "temperature": 0.3, "max_tokens": 600},
+                "normal": {"instruction": "Generate a standard briefing with title, source, and key point for each article.", "constraint": "Keep under 300 words total", "temperature": 0.4, "max_tokens": 800},
+                "detailed": {"instruction": "Do a deep dive on each article: background, key insight, and implication.", "constraint": "Each entry minimum 3 sentences, keep under 600 words", "temperature": 0.5, "max_tokens": 1200},
+                "humorous": {"instruction": "Write a witty commentary on these articles.", "constraint": "Not too harsh or vulgar, keep under 300 words", "temperature": 0.7, "max_tokens": 1000},
+            },
+        },
+    },
+    "social": {
+        "zh": {
+            "base_prompt": (
+                "你是一个社交动态摘要助手。以下是你关注的频道/用户的最新未读动态。\n"
+                "请通读所有动态，{style_instruction}\n\n"
+                "{data_str}\n\n"
+                "严格约束：\n"
+                "• 不要编造任何不在数据中的内容\n"
+                "• {style_constraint}\n"
+                "• 使用纯文本格式，不要Markdown标记语法"
+            ),
+            "styles": {
+                "concise": {"instruction": "每用一句话概括每条动态的核心内容。", "constraint": "总字数不超过100字", "temperature": 0.3, "max_tokens": 500},
+                "normal": {"instruction": "按来源频道分类汇总这些动态。", "constraint": "总字数不超过400字", "temperature": 0.4, "max_tokens": 800},
+                "detailed": {"instruction": "分析各频道活跃度和内容主题分布。", "constraint": "总字数不超过600字", "temperature": 0.5, "max_tokens": 1200},
+                "humorous": {"instruction": "挑最有意思的动态用幽默口吻点评。", "constraint": "不要过于刻薄或低俗，总字数不超过300字", "temperature": 0.7, "max_tokens": 800},
+            },
+        },
+        "en": {
+            "base_prompt": (
+                "You are a social feed summary assistant. Below are unread posts from your followed channels/users.\n"
+                "Read through all posts. {style_instruction}\n\n"
+                "{data_str}\n\n"
+                "Strict rules:\n"
+                "• Do not fabricate anything\n"
+                "• {style_constraint}\n"
+                "• Use plain text only, no Markdown"
+            ),
+            "styles": {
+                "concise": {"instruction": "Summarize each post in one sentence.", "constraint": "Keep under 100 words", "temperature": 0.3, "max_tokens": 500},
+                "normal": {"instruction": "Group posts by channel and summarize.", "constraint": "Keep under 400 words", "temperature": 0.4, "max_tokens": 800},
+                "detailed": {"instruction": "Analyze activity distribution and content themes across channels.", "constraint": "Keep under 600 words", "temperature": 0.5, "max_tokens": 1200},
+                "humorous": {"instruction": "Pick the most interesting posts and add witty commentary.", "constraint": "Not too harsh or vulgar, keep under 300 words", "temperature": 0.7, "max_tokens": 800},
+            },
+        },
+    },
+    "notification": {
+        "zh": {
+            "base_prompt": (
+                "你是一个通知摘要助手。以下是最新的未读通知列表。\n"
+                "请通读所有通知，{style_instruction}\n\n"
+                "{data_str}\n\n"
+                "严格约束：\n"
+                "• 只使用数据中的内容\n"
+                "• {style_constraint}\n"
+                "• 使用纯文本格式，不要Markdown标记语法"
+            ),
+            "styles": {
+                "concise": {"instruction": "一句话概括通知概况，列出标题。", "constraint": "总字数不超过80字", "temperature": 0.3, "max_tokens": 400},
+                "normal": {"instruction": "按来源分类汇总。", "constraint": "总字数不超过200字", "temperature": 0.4, "max_tokens": 600},
+                "detailed": {"instruction": "分析通知类型分布和紧急程度。", "constraint": "总字数不超过400字", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "用幽默的方式点评这些通知。", "constraint": "总字数不超过200字", "temperature": 0.7, "max_tokens": 600},
+            },
+        },
+        "en": {
+            "base_prompt": (
+                "You are a notification summary assistant. Below are the latest unread notifications.\n"
+                "Review all notifications. {style_instruction}\n\n"
+                "{data_str}\n\n"
+                "Strict rules:\n"
+                "• Only use content from the data below\n"
+                "• {style_constraint}\n"
+                "• Use plain text only, no Markdown"
+            ),
+            "styles": {
+                "concise": {"instruction": "One-sentence overview plus title list.", "constraint": "Keep under 80 words", "temperature": 0.3, "max_tokens": 400},
+                "normal": {"instruction": "Group by source/app.", "constraint": "Keep under 200 words", "temperature": 0.4, "max_tokens": 600},
+                "detailed": {"instruction": "Analyze notification types and urgency distribution.", "constraint": "Keep under 400 words", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "Add humorous commentary to these notifications.", "constraint": "Keep under 200 words", "temperature": 0.7, "max_tokens": 600},
+            },
+        },
+    },
+    "audio": {
+        "zh": {
+            "base_prompt": (
+                "你是一个播客/音频推荐助手。以下是最新的音频内容。\n"
+                "请阅读内容后，{style_instruction}\n\n"
+                "{data_str}\n\n"
+                "严格约束：\n"
+                "• 只使用数据中的内容\n"
+                "• {style_constraint}\n"
+                "• 使用纯文本格式，不要Markdown标记语法"
+            ),
+            "styles": {
+                "concise": {"instruction": "用一句话介绍这期音频内容。", "constraint": "总字数不超过50字", "temperature": 0.3, "max_tokens": 300},
+                "normal": {"instruction": "写一段推荐语，说明这期内容讲什么、为什么值得听。", "constraint": "总字数不超过150字", "temperature": 0.4, "max_tokens": 500},
+                "detailed": {"instruction": "详细说明内容要点，列出精彩看点和推荐理由。", "constraint": "总字数不超过300字", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "用风趣的语言推荐，一句推荐加一句吐槽。", "constraint": "总字数不超过100字", "temperature": 0.7, "max_tokens": 500},
+            },
+        },
+        "en": {
+            "base_prompt": (
+                "You are a podcast/audio recommendation assistant. Below is the latest audio content.\n"
+                "Review the content. {style_instruction}\n\n"
+                "{data_str}\n\n"
+                "Strict rules:\n"
+                "• Only use content from the data below\n"
+                "• {style_constraint}\n"
+                "• Use plain text only, no Markdown"
+            ),
+            "styles": {
+                "concise": {"instruction": "Introduce this audio in one sentence.", "constraint": "Keep under 50 words", "temperature": 0.3, "max_tokens": 300},
+                "normal": {"instruction": "Write a recommendation explaining what it's about and why it's worth listening to.", "constraint": "Keep under 150 words", "temperature": 0.4, "max_tokens": 500},
+                "detailed": {"instruction": "Detail key points, highlights, and reasons to listen.", "constraint": "Keep under 300 words", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "Recommend with humor: one recommendation plus one witty remark.", "constraint": "Keep under 100 words", "temperature": 0.7, "max_tokens": 500},
+            },
+        },
+    },
+    "default": {
+        "zh": {
+            "base_prompt": (
+                "你是一个Folo时间线摘要助手。以下是最新的内容列表。\n"
+                "请通读所有内容，{style_instruction}\n\n"
+                "{data_str}\n\n"
+                "严格约束：\n"
+                "• 只使用数据中的内容\n"
+                "• {style_constraint}\n"
+                "• 使用纯文本格式，不要Markdown标记语法"
+            ),
+            "styles": {
+                "concise": {"instruction": "生成一句话概览。", "constraint": "总字数不超过80字", "temperature": 0.3, "max_tokens": 400},
+                "normal": {"instruction": "生成一份简报，汇总主要内容。", "constraint": "总字数不超过200字", "temperature": 0.4, "max_tokens": 600},
+                "detailed": {"instruction": "生成详细解读，分析内容趋势。", "constraint": "总字数不超过400字", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "用幽默方式点评这些内容。", "constraint": "总字数不超过200字", "temperature": 0.7, "max_tokens": 600},
+            },
+        },
+        "en": {
+            "base_prompt": (
+                "You are a Folo timeline summary assistant. Below are the latest items.\n"
+                "Review all items. {style_instruction}\n\n"
+                "{data_str}\n\n"
+                "Strict rules:\n"
+                "• Only use content from the data below\n"
+                "• {style_constraint}\n"
+                "• Use plain text only, no Markdown"
+            ),
+            "styles": {
+                "concise": {"instruction": "Generate a one-line overview.", "constraint": "Keep under 80 words", "temperature": 0.3, "max_tokens": 400},
+                "normal": {"instruction": "Generate a briefing summarizing the main content.", "constraint": "Keep under 200 words", "temperature": 0.4, "max_tokens": 600},
+                "detailed": {"instruction": "Generate a detailed breakdown with trend analysis.", "constraint": "Keep under 400 words", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "Add humorous commentary to these items.", "constraint": "Keep under 200 words", "temperature": 0.7, "max_tokens": 600},
+            },
+        },
+    },
+}
+
+
 def detect_language(items: list) -> str:
     text = ""
     for item in items[:5]:
@@ -252,12 +436,14 @@ def _strip_markdown(text: str) -> str:
     text = re.sub(r'```[\s\S]*?```', '', text)
     # Remove inline code (`...`)
     text = re.sub(r'`([^`]+)`', r'\1', text)
-    # Remove bold (**...**)
-    text = re.sub(r'\*\*(.+?)\*\*', r'\1', text)
+    # Remove paired bold (**...**) across lines
+    text = re.sub(r'\*\*(.+?)\*\*', r'\1', text, flags=re.DOTALL)
     # Remove italic (*...*) but avoid eating asterisks used as bullets
     text = re.sub(r'(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)', r'\1', text)
     # Remove leading # heading markers
     text = re.sub(r'^#{1,6}\s+', '', text, flags=re.MULTILINE)
+    # Remove ** used as a standalone bullet/marker after numbering (e.g. "1. **text")
+    text = re.sub(r'^(\s*(?:\d+\.|[-\*])\s+)\*\*', r'\1', text, flags=re.MULTILINE)
     return text
 
 
@@ -292,19 +478,33 @@ class AIService:
             ai_style = context.get("ai_style", "normal")
             ai_temperature = context.get("ai_temperature")
             custom_template = context.get("ai_prompt_template")
+            source_type = context.get("type", "news")
 
             language = context.get("language") or detect_language(items)
+
+            is_folo = source_type == "folo"
+            folo_view_category = data.get("folo_view_category", "default") if is_folo else None
 
             items_text = ""
             for i, item in enumerate(items[:10]):
                 title = item.get("title", "")
-                hot = item.get("hot", "")
                 summary = item.get("summary", "")
-                items_text += f"{i+1}. {title}"
-                if hot:
-                    items_text += f" [{hot}]"
-                if summary:
-                    items_text += f"\n   {summary[:120]}"
+                if is_folo:
+                    author = item.get("author", "")
+                    feed_title = item.get("feed_title", "")
+                    source_info = feed_title or author
+                    items_text += f"{i+1}. {title}"
+                    if source_info:
+                        items_text += f" ({source_info})"
+                    if summary:
+                        items_text += f"\n   {summary[:200]}"
+                else:
+                    hot = item.get("hot", "")
+                    items_text += f"{i+1}. {title}"
+                    if hot:
+                        items_text += f" [{hot}]"
+                    if summary:
+                        items_text += f"\n   {summary[:120]}"
                 items_text += "\n"
 
             if language == "en":
@@ -325,11 +525,24 @@ class AIService:
                 temperature = ai_temperature or 0.7
                 max_tokens = 800
             else:
-                style_key = f"{language}_{ai_style}" if language == "en" else ai_style
-                preset = STYLE_PRESETS.get(style_key, STYLE_PRESETS.get(ai_style, STYLE_PRESETS["normal"]))
-                prompt = preset["prompt"].format(data_str=data_str)
-                temperature = ai_temperature if ai_temperature is not None else preset["temperature"]
-                max_tokens = preset["max_tokens"]
+                if is_folo:
+                    lang_key = "en" if language == "en" else "zh"
+                    view_params = FOLO_STYLE_PARAMS.get(folo_view_category, FOLO_STYLE_PARAMS["default"])
+                    lang_config = view_params[lang_key]
+                    style_params = lang_config["styles"].get(ai_style, lang_config["styles"]["normal"])
+                    prompt = lang_config["base_prompt"].format(
+                        style_instruction=style_params["instruction"],
+                        style_constraint=style_params["constraint"],
+                        data_str=data_str,
+                    )
+                    temperature = ai_temperature if ai_temperature is not None else style_params["temperature"]
+                    max_tokens = style_params["max_tokens"]
+                else:
+                    style_key = f"{language}_{ai_style}" if language == "en" else ai_style
+                    preset = STYLE_PRESETS.get(style_key, STYLE_PRESETS.get(ai_style, STYLE_PRESETS["normal"]))
+                    prompt = preset["prompt"].format(data_str=data_str)
+                    temperature = ai_temperature if ai_temperature is not None else preset["temperature"]
+                    max_tokens = preset["max_tokens"]
 
             result = await self.call_openai_api(prompt, max_tokens, temperature)
             content = (result.get("content") or "").strip()
@@ -338,7 +551,7 @@ class AIService:
                 return {
                     "success": True,
                     "content": content,
-                    "type": "news",
+                    "type": "folo" if is_folo else "news",
                     "style": ai_style,
                     "usage": result.get("usage"),
                 }
@@ -354,15 +567,19 @@ class AIService:
         data = context.get("data", {})
         items = data.get("items", [])
         language = context.get("language") or detect_language(items)
+        source_type = context.get("type", "news")
+        is_folo = source_type == "folo"
         if items:
             top = items[0]
             if language == "en":
-                fallback = f"\U0001f4cc Today's Hot: {top.get('title', '')}"
+                prefix = "Today's Pick" if is_folo else "Today's Hot"
+                fallback = f"\U0001f4cc {prefix}: {top.get('title', '')}"
             else:
-                fallback = f"\U0001f4cc \u4eca\u65e5\u70ed\u70b9\uff1a{top.get('title', '')}"
+                prefix = "今日精选" if is_folo else "今日热点"
+                fallback = f"\U0001f4cc {prefix}：{top.get('title', '')}"
         else:
-            fallback = "\U0001f4ec Updated" if language == "en" else "\U0001f4ec \u8ba2\u9605\u5df2\u66f4\u65b0"
-        return {"success": True, "content": fallback, "type": "news"}
+            fallback = "\U0001f4ec Updated" if language == "en" else "\U0001f4ec 订阅已更新"
+        return {"success": True, "content": fallback, "type": "folo" if is_folo else "news"}
 
     async def call_openai_api(self, prompt: str, max_tokens: Optional[int] = None, temperature: Optional[float] = None) -> Dict[str, Any]:
         if not settings.OPENAI_API_KEY:
