@@ -486,7 +486,7 @@ class AIService:
             folo_view_category = data.get("folo_view_category", "default") if is_folo else None
 
             items_text = ""
-            for i, item in enumerate(items[:10]):
+            for i, item in enumerate(items):
                 title = item.get("title", "")
                 summary = item.get("summary", "")
                 if is_folo:

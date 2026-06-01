@@ -1097,3 +1097,48 @@ class TestFoloFetchLimit:
             await svc._process_folo_subscription(data)
 
         assert mock_fetch.await_args.kwargs["limit"] == 50
+
+
+class TestAIReadsAllItems:
+    """AI summary must read ALL fetched items, not just the first 10."""
+
+    @pytest.mark.asyncio
+    async def test_ai_reads_all_thirty_items(self):
+        svc = AIService()
+        items = [
+            {"title": f"Article number {i}", "author": "a", "feed_title": "f", "summary": "s"}
+            for i in range(30)
+        ]
+        ctx = {
+            "data": {"items": items, "source": "Folo", "folo_view_category": "article"},
+            "subscription_name": "Folo",
+            "ai_style": "normal",
+            "type": "folo",
+        }
+
+        with patch.object(svc, "call_openai_api", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"success": True, "content": "x"}
+            await svc.generate_notification_content(ctx)
+
+        prompt = mock_call.await_args.args[0]
+        assert "Article number 0" in prompt, "First item missing"
+        assert "Article number 29" in prompt, "30th item missing — AI was capped at 10!"
+        assert "Article number 15" in prompt, "Middle item missing"
+
+    @pytest.mark.asyncio
+    async def test_news_reads_all_items_too(self):
+        svc = AIService()
+        items = [{"title": f"Hot topic {i}", "hot": f"{i}k", "summary": "s"} for i in range(25)]
+        ctx = {
+            "data": {"items": items, "source": "知乎"},
+            "subscription_name": "知乎",
+            "ai_style": "normal",
+            "type": "news",
+        }
+
+        with patch.object(svc, "call_openai_api", new_callable=AsyncMock) as mock_call:
+            mock_call.return_value = {"success": True, "content": "x"}
+            await svc.generate_notification_content(ctx)
+
+        prompt = mock_call.await_args.args[0]
+        assert "Hot topic 24" in prompt, "25th news item missing — capped at 10!"
