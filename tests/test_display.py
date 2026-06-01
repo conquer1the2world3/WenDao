@@ -402,10 +402,10 @@ class TestFoloUndoReadBatching:
              patch(
                  "app.services.telegram_polling.mark_folo_unread",
                  new_callable=AsyncMock,
-                 return_value=True,
+                 return_value=3,
              ) as mock_unread, \
              patch.object(polling, "_delete_message", new_callable=AsyncMock), \
-             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock) as mock_ans:
 
             await polling._handle_confirm_undo("cq-1", -100123, 999)
 
@@ -414,6 +414,8 @@ class TestFoloUndoReadBatching:
         assert call_args.args[0] == ["entry-1", "entry-2", "entry-3"], (
             f"Expected all 3 IDs in single batch call, got {call_args.args[0]}"
         )
+        answer_text = mock_ans.await_args.args[1]
+        assert "3/3" in answer_text, f"Expected '3/3' in answer, got: {answer_text}"
 
     @pytest.mark.asyncio
     async def test_confirm_undo_batched_with_twenty_entries(self):
@@ -435,10 +437,10 @@ class TestFoloUndoReadBatching:
              patch(
                  "app.services.telegram_polling.mark_folo_unread",
                  new_callable=AsyncMock,
-                 return_value=True,
+                 return_value=20,
              ) as mock_unread, \
              patch.object(polling, "_delete_message", new_callable=AsyncMock), \
-             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock) as mock_ans:
 
             await polling._handle_confirm_undo("cq-2", -100123, 999)
 
@@ -446,6 +448,7 @@ class TestFoloUndoReadBatching:
             f"Expected 1 batched call for 20 entries, got {mock_unread.await_count}"
         )
         assert mock_unread.await_args.args[0] == [f"e{i}" for i in range(20)]
+        assert "20/20" in mock_ans.await_args.args[1]
 
     @pytest.mark.asyncio
     async def test_confirm_undo_empty_selection_does_not_call(self):
@@ -473,6 +476,122 @@ class TestFoloUndoReadBatching:
             await polling._handle_confirm_undo("cq-3", -100123, 999)
 
         mock_unread.assert_not_awaited()
+
+
+class TestMarkFoloUnreadFanout:
+    """Direct tests for mark_folo_unread: must fan out N parallel single-item
+    DELETE /reads calls (Folo API rejects {"entryIds": [...]} with 422)."""
+
+    @staticmethod
+    def _build_aiohttp_mock(per_call_status: int = 200):
+        """Return a patched aiohttp.ClientSession whose request() returns per_call_status."""
+        mock_resp = MagicMock()
+        mock_resp.status = per_call_status
+        mock_resp.text = AsyncMock(return_value="")
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=None)
+
+        mock_session = MagicMock()
+        mock_session.request = MagicMock(return_value=mock_resp)
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=None)
+
+        mock_cls = MagicMock(return_value=mock_session)
+        return mock_cls, mock_session
+
+    @pytest.mark.asyncio
+    async def test_fanout_sends_one_request_per_entry(self):
+        """3 entry_ids must produce 3 HTTP DELETE requests (one per id, not one batch)."""
+        from app.services.content_fetcher import mark_folo_unread
+
+        mock_cls, mock_session = self._build_aiohttp_mock(per_call_status=200)
+
+        with patch("aiohttp.ClientSession", mock_cls), \
+             patch("app.services.content_fetcher.settings") as mock_settings:
+            mock_settings.FOLO_API_URL = "https://api.folo.is"
+            mock_settings.FOLO_TOKEN = "test-token"
+
+            success = await mark_folo_unread(["e1", "e2", "e3"])
+
+        assert success == 3, f"Expected 3 successes, got {success}"
+        assert mock_session.request.call_count == 3, (
+            f"Expected 3 parallel requests, got {mock_session.request.call_count}"
+        )
+        for call in mock_session.request.call_args_list:
+            assert call.args[0] == "DELETE", f"Expected DELETE method, got {call.args[0]}"
+            payload = call.kwargs["json"]
+            assert "entryId" in payload, f"Expected singular entryId key, got {payload}"
+            assert "entryIds" not in payload, f"Must NOT use batch entryIds key (422), got {payload}"
+
+    @pytest.mark.asyncio
+    async def test_fanout_uses_singular_entryid_per_call(self):
+        """Each call must carry its own entryId, not a shared one."""
+        from app.services.content_fetcher import mark_folo_unread
+
+        mock_cls, mock_session = self._build_aiohttp_mock(per_call_status=200)
+
+        with patch("aiohttp.ClientSession", mock_cls), \
+             patch("app.services.content_fetcher.settings") as mock_settings:
+            mock_settings.FOLO_API_URL = "https://api.folo.is"
+            mock_settings.FOLO_TOKEN = "test-token"
+
+            await mark_folo_unread(["alpha", "beta", "gamma"])
+
+        sent_ids = []
+        for call in mock_session.request.call_args_list:
+            payload = call.kwargs["json"]
+            sent_ids.append(payload["entryId"])
+        assert sent_ids == ["alpha", "beta", "gamma"], (
+            f"Expected per-call entryId, got {sent_ids}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_fanout_partial_failure_returns_success_count(self):
+        """If 2 of 3 calls fail, return value should be 1, not 0 or 3."""
+        from app.services.content_fetcher import mark_folo_unread
+
+        call_count = {"n": 0}
+
+        def make_resp():
+            call_count["n"] += 1
+            r = MagicMock()
+            r.status = 200 if call_count["n"] % 2 == 1 else 422
+            r.text = AsyncMock(return_value='{"code":3,"message":"Unprocessable content"}')
+            r.__aenter__ = AsyncMock(return_value=r)
+            r.__aexit__ = AsyncMock(return_value=None)
+            return r
+
+        mock_session = MagicMock()
+        mock_session.request = MagicMock(side_effect=lambda *a, **kw: make_resp())
+        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+        mock_session.__aexit__ = AsyncMock(return_value=None)
+        mock_cls = MagicMock(return_value=mock_session)
+
+        with patch("aiohttp.ClientSession", mock_cls), \
+             patch("app.services.content_fetcher.settings") as mock_settings:
+            mock_settings.FOLO_API_URL = "https://api.folo.is"
+            mock_settings.FOLO_TOKEN = "test-token"
+
+            success = await mark_folo_unread(["a", "b", "c"])
+
+        assert success == 2, f"Expected 2 successes (odd calls), got {success}"
+
+    @pytest.mark.asyncio
+    async def test_empty_list_returns_zero_no_calls(self):
+        """No IDs → no HTTP calls, return 0."""
+        from app.services.content_fetcher import mark_folo_unread
+
+        mock_cls, mock_session = self._build_aiohttp_mock(per_call_status=200)
+
+        with patch("aiohttp.ClientSession", mock_cls), \
+             patch("app.services.content_fetcher.settings") as mock_settings:
+            mock_settings.FOLO_API_URL = "https://api.folo.is"
+            mock_settings.FOLO_TOKEN = "test-token"
+
+            success = await mark_folo_unread([])
+
+        assert success == 0
+        assert mock_session.request.call_count == 0
 
 
 class TestFoloSubscribeConversation:

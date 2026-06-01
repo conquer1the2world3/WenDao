@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import json
 from typing import Dict, Any, Optional
@@ -213,31 +214,45 @@ async def mark_folo_read(entry_ids: list, token: Optional[str] = None) -> bool:
         return False
 
 
-async def mark_folo_unread(entry_ids: list, token: Optional[str] = None) -> bool:
-    """批量标记 Folo 条目为未读 (DELETE /reads)
+async def mark_folo_unread(entry_ids: list, token: Optional[str] = None) -> int:
+    """并发标记 Folo 条目为未读 (DELETE /reads)
 
-    一次性提交整个 entryIds 列表，避免逐条调用导致 20+ 请求卡死 bot。
+    Folo API 的 DELETE /reads 一次只接受单个 entryId（payload 为 {"entryId": "..."}），
+    提交 {"entryIds": [...]} 会返回 422 Unprocessable content。
+    因此用 asyncio.gather 并发扇出 N 个请求，N 条几乎和 1 条一样快。
+
+    返回成功数量。
     """
     folo_token = token or settings.FOLO_TOKEN
     if not folo_token or not entry_ids:
-        return False
-    try:
-        import aiohttp
-        url = f"{settings.FOLO_API_URL}/reads"
-        headers = {
-            "Authorization": f"Bearer {folo_token}",
-            "Cookie": f"__Secure-better-auth.session_token={folo_token}; better-auth.session_token={folo_token}",
-            "Content-Type": "application/json",
-        }
-        async with aiohttp.ClientSession() as session:
-            async with session.request("DELETE", url, json={"entryIds": entry_ids}, headers=headers,
-                                       timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                if resp.status == 200:
-                    logger.info(f"Folo 批量标记未读成功: {len(entry_ids)} 条")
-                    return True
-                text = await resp.text()
-                logger.warning(f"Folo 批量标记未读失败: {resp.status} {text[:200]}")
-                return False
-    except Exception as e:
-        logger.warning(f"Folo 批量标记未读异常: {e}")
-        return False
+        return 0
+    import aiohttp
+    url = f"{settings.FOLO_API_URL}/reads"
+    headers = {
+        "Authorization": f"Bearer {folo_token}",
+        "Cookie": f"__Secure-better-auth.session_token={folo_token}; better-auth.session_token={folo_token}",
+        "Content-Type": "application/json",
+    }
+
+    async def _mark_one(entry_id: str) -> bool:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.request(
+                    "DELETE", url,
+                    json={"entryId": entry_id},
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    if resp.status == 200:
+                        return True
+                    text = await resp.text()
+                    logger.warning(f"Folo 标记未读失败: {entry_id} {resp.status} {text[:200]}")
+                    return False
+        except Exception as e:
+            logger.warning(f"Folo 标记未读异常: {entry_id} {e}")
+            return False
+
+    results = await asyncio.gather(*[_mark_one(eid) for eid in entry_ids])
+    success = sum(1 for r in results if r)
+    logger.info(f"Folo 批量标记未读完成: {success}/{len(entry_ids)} 条")
+    return success

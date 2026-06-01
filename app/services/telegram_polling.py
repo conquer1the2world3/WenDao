@@ -442,8 +442,7 @@ class TelegramPolling:
             return
 
         entry_ids = [entry["id"] for entry in selected_entries]
-        ok = await mark_folo_unread(entry_ids)
-        success_count = len(entry_ids) if ok else 0
+        success_count = await mark_folo_unread(entry_ids)
 
         orig_msg_id = session.get("orig_msg_id")
         sub_id = session.get("sub_id")
