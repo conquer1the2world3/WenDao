@@ -112,6 +112,7 @@ class NotificationService:
                     await redis_client.set_cache(push_key, {
                         "entry_ids": entry_ids,
                         "titles": titles,
+                        "view_category": sub_data.get("folo_view_category"),
                     }, ttl_until_midnight())
                     asyncio.ensure_future(mark_folo_read(entry_ids))
 

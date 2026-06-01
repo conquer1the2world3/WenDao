@@ -115,6 +115,8 @@ class TelegramPolling:
                 await self._handle_confirm_undo(cq_id, chat_id, message_id)
             elif action == "cancel_undo":
                 await self._handle_cancel_undo(cq_id, chat_id, message_id)
+            elif action == "undo_all":
+                await self._handle_undo_all(cq_id, chat_id, message_id)
             elif action == "next_page":
                 await self._handle_next_page(cq_id, chat_id, message_id, *args)
             else:
@@ -312,18 +314,25 @@ class TelegramPolling:
             await self._answer_callback(cq_id, "没有可撤销的条目")
             return
 
-        display_count = min(len(entry_ids), 20)
+        view_category = data.get("view_category")
+        display_limit = 5 if view_category == "article" else 10
+        total_available = len(entry_ids)
+        display_count = min(total_available, display_limit)
         display_ids = entry_ids[:display_count]
         display_titles = titles[:display_count]
-        if len(entry_ids) > 20:
-            display_titles = display_titles + [f"...及其他 {len(entry_ids) - 20} 条"]
+        extra = total_available - display_count
+        if extra > 0:
+            tail = f"\n...及其他 {extra} 条"
+        else:
+            tail = ""
 
         selected = [False] * len(display_ids)
 
-        text = "\U0001f4dd <b>\u9009\u62e9\u8981\u64a4\u9500\u5df2\u8bfb\u7684\u5185\u5bb9\uff1a</b>\n\n"
-        for i, title in enumerate(display_titles[:20]):
+        type_tag = f"（{'文章' if view_category == 'article' else view_category or '混合'} {display_count} 条）"
+        text = f"\U0001f4dd <b>\u9009\u62e9\u8981\u64a4\u9500\u5df2\u8bfb\u7684\u5185\u5bb9{type_tag}\uff1a</b>\n\n"
+        for i, title in enumerate(display_titles):
             text += f"\u2610 {i+1}. {title[:60]}\n"
-        text += "\n\u70b9\u51fb\u4e0b\u65b9\u6309\u94ae\u5207\u6362\u9009\u62e9\uff0c\u5b8c\u6210\u540e\u70b9\u51fb\u786e\u8ba4\u3002"
+        text += f"{tail}\n\n\u70b9\u51fb\u4e0b\u65b9\u6309\u94ae\u5207\u6362\u9009\u62e9\uff0c\u5b8c\u6210\u540e\u70b9\u51fb\u786e\u8ba4\u3002"
 
         keyboard = []
         row = []
@@ -335,8 +344,11 @@ class TelegramPolling:
         if row:
             keyboard.append(row)
         keyboard.append([
+            {"text": "\u2705 \u5168\u90e8\u64a4\u9500", "callback_data": "undo_all"},
             {"text": "\u2705 \u786e\u8ba4", "callback_data": "confirm_undo"},
-            {"text": "\u274c \u53d6\u6d88", "callback_data": "cancel_undo"},
+        ])
+        keyboard.append([
+            {"text": "\u274c \u53d6\u6d62", "callback_data": "cancel_undo"},
         ])
         markup = {"inline_keyboard": keyboard}
 
@@ -478,6 +490,21 @@ class TelegramPolling:
         await redis_client.redis.delete(session_key)
         await self._delete_message(chat_id, message_id)
         await self._answer_callback(cq_id, "\u5df2\u53d6\u6d88")
+
+    async def _handle_undo_all(self, cq_id: str, chat_id: str, message_id: int):
+        """一键全选并确认撤销"""
+        session_key = f"folo:undo:session:{message_id}"
+        session = await redis_client.get_cache(session_key)
+        if not session:
+            await self._answer_callback(cq_id, "\u4f1a\u8bdd\u5df2\u8fc7\u671f")
+            return
+        entries = session.get("entries", [])
+        if not entries:
+            await self._answer_callback(cq_id, "\u6ca1\u6709\u53ef\u64a4\u9500\u7684\u6761\u76ee")
+            return
+        session["selected"] = [True] * len(entries)
+        await redis_client.set_cache(session_key, session, 3600)
+        await self._handle_confirm_undo(cq_id, chat_id, message_id)
 
     async def _handle_next_page(self, cq_id: str, chat_id: str, message_id: int, sub_id: str = "", page_identifier: str = ""):
         if not sub_id or not page_identifier:
