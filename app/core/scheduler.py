@@ -133,21 +133,27 @@ class Scheduler:
                 # 如果需要发送通知，生成AI摘要并加入通知队列
                 if result.get("needs_notification"):
                     notification_payload = result.get("data", {})
-                    ai_context = {
-                        "type": subscription_data.get("type"),
-                        "data": notification_payload,
-                        "subscription_name": subscription_data.get("name"),
-                        "ai_style": subscription_data.get("ai_style", "normal"),
-                        "ai_temperature": subscription_data.get("ai_temperature"),
-                        "ai_prompt_template": subscription_data.get("ai_prompt_template"),
-                    }
-                    try:
-                        ai_result = await self.ai_service.generate_notification_content(ai_context)
-                        if ai_result.get("success"):
-                            notification_payload["ai_summary"] = ai_result["content"]
-                            logger.info(f"AI内容生成成功: {subscription_id}")
-                    except Exception as e:
-                        logger.warning(f"AI内容生成失败 {subscription_id}: {e}")
+
+                    if subscription_data.get("type") == "reminder":
+                        # 提醒类型跳过AI，直接用预设内容
+                        notification_payload["ai_summary"] = notification_payload.get("reminder_message", "提醒事项")
+                        logger.info(f"提醒订阅跳过AI: {subscription_id}")
+                    else:
+                        ai_context = {
+                            "type": subscription_data.get("type"),
+                            "data": notification_payload,
+                            "subscription_name": subscription_data.get("name"),
+                            "ai_style": subscription_data.get("ai_style", "normal"),
+                            "ai_temperature": subscription_data.get("ai_temperature"),
+                            "ai_prompt_template": subscription_data.get("ai_prompt_template"),
+                        }
+                        try:
+                            ai_result = await self.ai_service.generate_notification_content(ai_context)
+                            if ai_result.get("success"):
+                                notification_payload["ai_summary"] = ai_result["content"]
+                                logger.info(f"AI内容生成成功: {subscription_id}")
+                        except Exception as e:
+                            logger.warning(f"AI内容生成失败 {subscription_id}: {e}")
 
                     notification_data = {
                         "subscription_id": subscription_id,
@@ -267,6 +273,10 @@ class Scheduler:
                     await redis_client.set_subscription_status(
                         sub["subscription_id"], "pending"
                     )
+                    # 一次性提醒触发后自动移除cron订阅，避免重复
+                    if subscription_data.get("config", {}).get("reminder_once"):
+                        await redis_client.remove_cron_subscription(sub["subscription_id"])
+                        logger.info(f"一次性提醒已移除cron: {sub['subscription_id']}")
         except Exception as e:
             logger.error(f"检查定时触发时发生错误: {e}")
 
