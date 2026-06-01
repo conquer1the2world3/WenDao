@@ -7,9 +7,10 @@ from datetime import datetime
 import json
 
 from app.core.config import settings
-from app.core.redis_client import redis_client
+from app.core.redis_client import redis_client, ttl_until_midnight
 from app.services.ai_service import _strip_markdown
 from app.services.rag_service import rag_service
+from app.services.content_fetcher import mark_folo_read
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ class NotificationService:
             total = sub_data.get("total", 0)
             items = sub_data.get("items", [])
             sub_id = data.get("subscription_id", "")
+            is_folo = sub_data.get("folo_view_category") is not None
 
             if not items:
                 result = await self._call_telegram_api(
@@ -81,14 +83,69 @@ class NotificationService:
                 return {**result, "message_ids": [result.get("message_id")] if result.get("success") else [], "telegraph_url": None}
 
             telegram_style = data.get("ai_style", "normal")
-            telegraph_url = await self._create_telegraph_page(items, source, ai_summary)
+            telegraph_url = await self._create_telegraph_page(items, source, ai_summary, is_folo=is_folo)
 
-            result1 = await self._send_summary_text(chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url, telegram_style)
+            result1 = await self._send_summary_text(chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url, telegram_style, is_folo=is_folo)
 
             ok = result1.get("success") or False
             msg_ids = []
             if result1.get("message_id"):
                 msg_ids.append(result1["message_id"])
+
+            # 初始推送成功后写入AI风格缓存，换风格时直接从Redis读
+            if ok and ai_summary and sub_id:
+                style_key = f"cache:ai:{sub_id}:{telegram_style}"
+                await redis_client.set_cache(style_key, {
+                    "content": ai_summary,
+                    "telegraph_url": telegraph_url,
+                }, ttl_until_midnight())
+
+            # Folo: 存储条目ID用于撤销已读 + 自动标记为已读
+            if ok and is_folo and sub_id and msg_ids:
+                entry_ids = [item.get("entry_id") for item in items if item.get("entry_id")]
+                if entry_ids:
+                    push_key = f"folo:push:{sub_id}:{msg_ids[0]}"
+                    titles = []
+                    for item in items:
+                        if item.get("entry_id"):
+                            titles.append(item.get("title", ""))
+                    await redis_client.set_cache(push_key, {
+                        "entry_ids": entry_ids,
+                        "titles": titles,
+                    }, ttl_until_midnight())
+                    asyncio.ensure_future(mark_folo_read(entry_ids))
+
+            # Folo cursor 存储：用于"下一页"分页
+            if ok and is_folo and sub_id and msg_ids:
+                folo_next_cursor = sub_data.get("folo_next_cursor")
+                if folo_next_cursor is not None:
+                    folo_view = sub_data.get("folo_view")
+                    config = data.get("config", {})
+                    folo_token = config.get("folo_token") or ""
+                    source_name = sub_data.get("source", "")
+                    ai_style = data.get("ai_style", "normal")
+                    custom_page_num = data.get("custom_page_num")
+
+                    page_key = f"folo:page:{sub_id}:{msg_ids[0]}"
+                    if custom_page_num is not None:
+                        current_page_num = custom_page_num
+                    else:
+                        existing = await redis_client.get_cache(page_key)
+                        if existing:
+                            current_page_num = existing.get("page_num", 0) + 1
+                        else:
+                            current_page_num = 1
+                    await redis_client.set_cache(page_key, {
+                        "cursor": folo_next_cursor,
+                        "view": folo_view,
+                        "page_num": current_page_num,
+                        "name": source_name,
+                        "ai_style": ai_style,
+                        "folo_token": folo_token,
+                    }, ttl_until_midnight())
+                    next_markup = self._build_inline_keyboard(sub_id, telegram_style, is_folo=True, page_identifier=str(msg_ids[0]))
+                    await self._edit_message_keyboard(chat_id, bot_token, sub_id, msg_ids[0], next_markup)
+
             return {
                 "success": ok,
                 "text_result": result1,
@@ -99,10 +156,19 @@ class NotificationService:
             logger.warning(f"Telegram\u901a\u77e5\u53d1\u9001\u5f02\u5e38: {e}")
             return {"success": False, "error": f"Telegram\u901a\u77e5\u53d1\u9001\u5931\u8d25: {str(e)}", "message_ids": [], "telegraph_url": None}
 
-    async def _send_summary_text(self, chat_id: str, bot_token: str, sub_id: str, source: str, total: int, ai_summary: str, telegraph_url: str, style: str = "normal") -> dict:
+    async def _send_summary_text(self, chat_id: str, bot_token: str, sub_id: str, source: str, total: int, ai_summary: str, telegraph_url: str, style: str = "normal", is_folo: bool = False) -> dict:
         ai_summary = _strip_markdown(ai_summary)
         header = f"\U0001f4ec <b>{source}</b>"
-        footer_lines = [f"\U0001f4ca <b>{total}</b> \u6761\u70ed\u95e8\u8bdd\u9898"]
+        is_reminder = "\u63d0\u9192" in source
+        if is_reminder:
+            footer_lines = [f"\U0001f514 <b>{total}</b> \u6761\u63d0\u9192"]
+        elif is_folo:
+            if total > 0:
+                footer_lines = [f"\U0001f4e8 <b>{total}</b> \u6761\u5185\u5bb9"]
+            else:
+                footer_lines = ["\U0001f4ed \u6682\u65e0\u66f4\u65b0"]
+        else:
+            footer_lines = [f"\U0001f4ca <b>{total}</b> \u6761\u70ed\u95e8\u8bdd\u9898"]
         if telegraph_url:
             footer_lines.append(f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
         footer = "\n".join(footer_lines)
@@ -124,7 +190,9 @@ class NotificationService:
             else:
                 text = text[:4096]  # fallback: hard truncate
 
-        markup = self._build_inline_keyboard(sub_id, style)
+        markup = self._build_inline_keyboard(sub_id, style, is_folo=is_folo)
+        if is_reminder:
+            markup = {"inline_keyboard": []}
         return await self._call_telegram_api(
             {"chat_id": chat_id, "text": text[:4096], "parse_mode": "HTML", "disable_web_page_preview": True, "reply_markup": markup},
             bot_token, sub_id,
@@ -132,6 +200,7 @@ class NotificationService:
 
     async def _send_media_group(self, chat_id: str, bot_token: str, sub_id: str, items: list) -> dict:
         media = []
+        has_hot = any(item.get("hot") for item in items)
         for i, item in enumerate(items):
             image = item.get("image", "")
             if not image:
@@ -139,9 +208,14 @@ class NotificationService:
             title = item.get("title", "")
             hot = item.get("hot", "")
             url = item.get("url", "")
+            author = item.get("author", "")
+            feed_title = item.get("feed_title", "")
             caption = f"<b>{i+1}. {title[:100]}</b>"
             if hot:
                 caption += f"\n<code>{hot}</code>"
+            elif author or feed_title:
+                source_parts = [p for p in (author, feed_title) if p]
+                caption += f"\n<code>{' - '.join(source_parts)}</code>"
             if url:
                 caption += f"\n<a href=\"{url}\">\u67e5\u770b\u8be6\u60c5</a>"
             media.append({
@@ -170,13 +244,23 @@ class NotificationService:
             logger.error(f"Telegram\u76f8\u518c\u7ec4\u8bf7\u6c42\u5931\u8d25: {e}")
             return {"success": False, "error": str(e)}
 
-    def _build_inline_keyboard(self, sub_id: str, style: str = "normal") -> dict:
+    def _build_inline_keyboard(self, sub_id: str, style: str = "normal", is_folo: bool = False, page_identifier: str = "") -> dict:
         buttons = []
         if sub_id:
             buttons.append([
                 {"text": "\U0001f504 \u6362\u98ce\u683c", "callback_data": f"change_style:{sub_id}:{style}"},
                 {"text": "\U0001f5bc \u67e5\u770b\u56fe\u7247", "callback_data": f"show_images:{sub_id}"},
             ])
+            if is_folo:
+                folo_buttons = []
+                if page_identifier:
+                    folo_buttons.append(
+                        {"text": "\u23ed\ufe0f \u4e0b\u4e00\u9875", "callback_data": f"next_page:{sub_id}:{page_identifier}"},
+                    )
+                folo_buttons.append(
+                    {"text": "\u21a9\ufe0f \u64a4\u9500\u5df2\u8bfb", "callback_data": f"undo_read:{sub_id}"},
+                )
+                buttons.append(folo_buttons)
         return {"inline_keyboard": buttons}
 
     async def _call_telegram_api(self, payload: dict, bot_token: str, sub_id: str = "") -> dict:
@@ -195,16 +279,35 @@ class NotificationService:
             logger.warning(f"Telegram API\u8bf7\u6c42\u5f02\u5e38: {e}")
             return {"success": False, "error": str(e)}
 
-    async def _create_telegraph_page(self, items: list, source: str, ai_summary: str = "") -> str:
+    async def _edit_message_keyboard(self, chat_id: str, bot_token: str, sub_id: str, message_id: int, reply_markup: dict) -> dict:
         try:
+            url = f"https://api.telegram.org/bot{bot_token}/editMessageReplyMarkup"
             async with aiohttp.ClientSession() as session:
-                acct_resp = await session.post(
+                async with session.post(url, json={
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "reply_markup": reply_markup,
+                }, timeout=15, proxy=settings.PROXY_URL) as resp:
+                    result = await resp.json()
+                    if result.get("ok"):
+                        logger.info(f"Telegram\u952e\u76d8\u7f16\u8f91\u6210\u529f msg_id={message_id}: {sub_id}")
+                        return {"success": True}
+                    logger.error(f"Telegram\u952e\u76d8\u7f16\u8f91\u5931\u8d25 {sub_id}: {result}")
+                    return {"success": False, "error": str(result)}
+        except (Exception, asyncio.CancelledError) as e:
+            logger.warning(f"Telegram\u952e\u76d8\u7f16\u8f91\u5f02\u5e38: {e}")
+            return {"success": False, "error": str(e)}
+
+    async def _create_telegraph_page(self, items: list, source: str, ai_summary: str = "", is_folo: bool = False) -> str:
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(proxies=None, timeout=15) as client:
+                acct_resp = await client.post(
                     "https://api.telegra.ph/createAccount",
                     json={"short_name": "AI_SubAssistant", "author_name": "AI\u8ba2\u9605\u52a9\u624b"},
-                    timeout=10,
-                    proxy=settings.PROXY_URL,
                 )
-                acct = await acct_resp.json()
+                acct = acct_resp.json()
                 if not acct.get("ok"):
                     logger.warning(f"\u521b\u5efaTelegraph\u8d26\u53f7\u5931\u8d25: {acct}")
                     return ""
@@ -215,17 +318,27 @@ class NotificationService:
                     nodes.append({"tag": "blockquote", "children": [ai_summary]})
                     nodes.append({"tag": "hr"})
 
-                for i, item in enumerate(items):
+                max_items = min(len(items), 50)
+                for i, item in enumerate(items[:max_items]):
                     title = item.get("title", "")
                     hot = item.get("hot", "")
                     url = item.get("url", "")
                     summary = item.get("summary", "")
                     image = item.get("image", "")
+                    author = item.get("author", "")
+                    feed_title = item.get("feed_title", "")
                     nodes.append({
                         "tag": "h3",
                         "children": [f"{i+1}. {title}"],
                     })
-                    if hot:
+                    if is_folo:
+                        if author or feed_title:
+                            source_parts = [p for p in (author, feed_title) if p]
+                            nodes.append({
+                                "tag": "p",
+                                "children": [{"tag": "b", "children": ["\u6765\u6e90: "]}, " \u2014 ".join(source_parts)],
+                            })
+                    elif hot:
                         nodes.append({
                             "tag": "p",
                             "children": [{"tag": "b", "children": ["\u70ed\u5ea6: "]}, hot],
@@ -236,7 +349,7 @@ class NotificationService:
                             "attrs": {"src": image},
                         })
                     if summary:
-                        nodes.append({"tag": "p", "children": [summary]})
+                        nodes.append({"tag": "p", "children": [summary[:300]]})
                     if url:
                         nodes.append({
                             "tag": "p",
@@ -244,18 +357,17 @@ class NotificationService:
                         })
                     nodes.append({"tag": "hr"})
 
-                page_resp = await session.post(
+                page_title_suffix = "条内容" if is_folo else "条热门"
+                page_resp = await client.post(
                     "https://api.telegra.ph/createPage",
                     json={
                         "access_token": token,
-                        "title": f"{source} - {len(items)}\u6761\u70ed\u95e8",
+                        "title": f"{source} - {len(items)}{page_title_suffix}",
                         "author_name": "AI\u8ba2\u9605\u52a9\u624b",
                         "content": json.dumps(nodes, ensure_ascii=False),
                     },
-                    timeout=15,
-                    proxy=settings.PROXY_URL,
                 )
-                page = await page_resp.json()
+                page = page_resp.json()
                 if page.get("ok"):
                     page_url = page["result"]["url"]
                     logger.info(f"Telegraph\u9875\u9762\u521b\u5efa\u6210\u529f: {page_url}")
