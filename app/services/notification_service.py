@@ -15,6 +15,34 @@ from app.services.content_fetcher import mark_folo_read
 logger = logging.getLogger(__name__)
 
 
+def _build_folo_message_text(source: str, total: int, ai_summary: str, telegraph_url: str) -> str:
+    """Build the HTML text for a folo summary message, truncated to fit Telegram's 4096 limit."""
+    ai_summary = _strip_markdown(ai_summary)
+    header = f"\U0001f4ec <b>{source}</b>"
+    if total > 0:
+        footer_lines = [f"\U0001f4e8 <b>{total}</b> \u6761\u5185\u5bb9"]
+    else:
+        footer_lines = ["\U0001f4ed \u6682\u65e0\u66f4\u65b0"]
+    if telegraph_url:
+        footer_lines.append(f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
+    footer = "\n".join(footer_lines)
+    lines = [header]
+    if ai_summary:
+        lines.append(f"\n{ai_summary}")
+    lines.append(f"\n{footer}")
+    text = "\n".join(lines)
+    if len(text) > 4096:
+        overhead = len(header) + len(footer) + 2
+        max_summary_len = 4096 - overhead - 10
+        if max_summary_len > 50:
+            ai_summary = ai_summary[:max_summary_len]
+            lines = [header, f"\n{ai_summary}", f"\n{footer}"]
+            text = "\n".join(lines)
+        else:
+            text = text[:4096]
+    return text
+
+
 class NotificationService:
     async def send_notification(self, notification_data: Dict[str, Any]) -> Dict[str, Any]:
         try:
@@ -116,34 +144,48 @@ class NotificationService:
                     }, ttl_until_midnight())
                     asyncio.ensure_future(mark_folo_read(entry_ids))
 
-            # Folo cursor 存储：用于"下一页"分页
             if ok and is_folo and sub_id and msg_ids:
                 folo_next_cursor = sub_data.get("folo_next_cursor")
                 if folo_next_cursor is not None:
                     folo_view = sub_data.get("folo_view")
+                    folo_view_category = sub_data.get("folo_view_category", "default")
                     config = data.get("config", {})
                     folo_token = config.get("folo_token") or ""
                     source_name = sub_data.get("source", "")
                     ai_style = data.get("ai_style", "normal")
                     custom_page_num = data.get("custom_page_num")
 
-                    page_key = f"folo:page:{sub_id}:{msg_ids[0]}"
+                    state_key = f"folo:page:{sub_id}:{msg_ids[0]}:state"
                     if custom_page_num is not None:
                         current_page_num = custom_page_num
                     else:
-                        existing = await redis_client.get_cache(page_key)
+                        existing = await redis_client.get_cache(state_key)
                         if existing:
                             current_page_num = existing.get("page_num", 0) + 1
                         else:
                             current_page_num = 1
-                    await redis_client.set_cache(page_key, {
+
+                    page_cache_key = f"folo:page:{sub_id}:{msg_ids[0]}:{current_page_num}"
+                    await redis_client.set_cache(page_cache_key, {
+                        "items": items,
+                        "ai_summary": ai_summary,
+                        "telegraph_url": telegraph_url,
                         "cursor": folo_next_cursor,
-                        "view": folo_view,
+                    }, ttl_until_midnight())
+
+                    await redis_client.set_cache(state_key, {
                         "page_num": current_page_num,
-                        "name": source_name,
+                        "next_cursor": folo_next_cursor,
+                        "view": folo_view,
+                        "view_category": folo_view_category,
                         "ai_style": ai_style,
+                        "name": source_name,
                         "folo_token": folo_token,
                     }, ttl_until_midnight())
+
+                    marker_key = f"folo:page:{sub_id}:{msg_ids[0]}"
+                    await redis_client.set_cache(marker_key, {"page_num": current_page_num}, ttl_until_midnight())
+
                     next_markup = self._build_inline_keyboard(sub_id, telegram_style, is_folo=True, page_identifier=str(msg_ids[0]))
                     await self._edit_message_keyboard(chat_id, bot_token, sub_id, msg_ids[0], next_markup)
 
@@ -158,38 +200,34 @@ class NotificationService:
             return {"success": False, "error": f"Telegram\u901a\u77e5\u53d1\u9001\u5931\u8d25: {str(e)}", "message_ids": [], "telegraph_url": None}
 
     async def _send_summary_text(self, chat_id: str, bot_token: str, sub_id: str, source: str, total: int, ai_summary: str, telegraph_url: str, style: str = "normal", is_folo: bool = False) -> dict:
-        ai_summary = _strip_markdown(ai_summary)
-        header = f"\U0001f4ec <b>{source}</b>"
-        is_reminder = "\u63d0\u9192" in source
-        if is_reminder:
-            footer_lines = [f"\U0001f514 <b>{total}</b> \u6761\u63d0\u9192"]
-        elif is_folo:
-            if total > 0:
-                footer_lines = [f"\U0001f4e8 <b>{total}</b> \u6761\u5185\u5bb9"]
-            else:
-                footer_lines = ["\U0001f4ed \u6682\u65e0\u66f4\u65b0"]
+        is_reminder = False
+        if is_folo:
+            text = _build_folo_message_text(source, total, ai_summary, telegraph_url)
         else:
-            footer_lines = [f"\U0001f4ca <b>{total}</b> \u6761\u70ed\u95e8\u8bdd\u9898"]
-        if telegraph_url:
-            footer_lines.append(f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
-        footer = "\n".join(footer_lines)
-
-        lines = [header]
-        if ai_summary:
-            lines.append(f"\n{ai_summary}")
-        lines.append(f"\n{footer}")
-        text = "\n".join(lines)
-
-        # Smart truncation: keep footer intact when text exceeds Telegram's 4096 limit
-        if len(text) > 4096:
-            overhead = len(header) + len(footer) + 2  # +2 for \n separators
-            max_summary_len = 4096 - overhead - 10  # 10-char safety buffer
-            if max_summary_len > 50:
-                ai_summary = ai_summary[:max_summary_len]
-                lines = [header, f"\n{ai_summary}", f"\n{footer}"]
-                text = "\n".join(lines)
+            ai_summary = _strip_markdown(ai_summary)
+            header = f"\U0001f4ec <b>{source}</b>"
+            is_reminder = "\u63d0\u9192" in source
+            if is_reminder:
+                footer_lines = [f"\U0001f514 <b>{total}</b> \u6761\u63d0\u9192"]
             else:
-                text = text[:4096]  # fallback: hard truncate
+                footer_lines = [f"\U0001f4ca <b>{total}</b> \u6761\u70ed\u95e8\u8bdd\u9898"]
+            if telegraph_url:
+                footer_lines.append(f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
+            footer = "\n".join(footer_lines)
+            lines = [header]
+            if ai_summary:
+                lines.append(f"\n{ai_summary}")
+            lines.append(f"\n{footer}")
+            text = "\n".join(lines)
+            if len(text) > 4096:
+                overhead = len(header) + len(footer) + 2
+                max_summary_len = 4096 - overhead - 10
+                if max_summary_len > 50:
+                    ai_summary = ai_summary[:max_summary_len]
+                    lines = [header, f"\n{ai_summary}", f"\n{footer}"]
+                    text = "\n".join(lines)
+                else:
+                    text = text[:4096]
 
         markup = self._build_inline_keyboard(sub_id, style, is_folo=is_folo)
         if is_reminder:

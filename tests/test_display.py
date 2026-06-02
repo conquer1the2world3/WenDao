@@ -280,6 +280,335 @@ class TestFoloPagination:
             mock_handler.assert_called_once_with("cq-next", -100123, 303, "sub-folo", "99999")
 
 
+class TestFoloNextPageCache:
+    """folo 'next page' uses per-page Redis cache; on miss does direct fetch+AI+telegraph
+    and editMessageText the original. Must NOT call /api/v1/subscriptions/{id}/trigger."""
+
+    @staticmethod
+    def _make_polling():
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._session = MagicMock()
+        return polling
+
+    @staticmethod
+    def _patched_rc(get_value=None):
+        mock_rc = MagicMock()
+        mock_rc.get_cache = AsyncMock(return_value=get_value)
+        mock_rc.set_cache = AsyncMock()
+        return mock_rc
+
+    @pytest.mark.asyncio
+    async def test_state_missing_answers_last_page(self):
+        polling = self._make_polling()
+        mock_rc = self._patched_rc(get_value=None)
+
+        with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock) as mock_ans, \
+             patch.object(polling.content_fetcher, "fetch_folo_timeline", new_callable=AsyncMock) as mock_fetch, \
+             patch.object(polling, "_session") as mock_session:
+            await polling._handle_next_page("cq-1", -100123, 303, "sub-folo", "99999")
+
+        mock_ans.assert_called_once()
+        assert "\u5df2\u5230\u6700\u540e\u4e00\u9875" in mock_ans.await_args.args[1]
+        mock_fetch.assert_not_called()
+        mock_session.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_no_next_cursor_answers_no_more(self):
+        polling = self._make_polling()
+        state = {"page_num": 3, "next_cursor": None, "view": 0, "ai_style": "normal", "name": "F"}
+        mock_rc = self._patched_rc(get_value=state)
+
+        with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock) as mock_ans:
+            await polling._handle_next_page("cq-1", -100123, 303, "sub-folo", "99999")
+
+        assert "\u6ca1\u6709\u66f4\u591a\u5185\u5bb9" in mock_ans.await_args.args[1]
+        assert mock_rc.set_cache.await_count == 0
+
+    @pytest.mark.asyncio
+    async def test_cache_hit_skips_fetch_and_ai(self):
+        """Page 2 cached: editMessageText with cached data, NO fetch / NO AI / NO telegraph."""
+        polling = self._make_polling()
+        state = {
+            "page_num": 1,
+            "next_cursor": "cursor-page-2",
+            "view": 0,
+            "view_category": "article",
+            "ai_style": "normal",
+            "name": "My Folo",
+            "folo_token": "tok",
+        }
+        page2 = {
+            "items": [{"entry_id": "e1", "title": "Cached Title"}],
+            "ai_summary": "Cached AI summary",
+            "telegraph_url": "https://telegra.ph/cached",
+            "cursor": "cursor-page-3",
+        }
+        mock_rc = MagicMock()
+        mock_rc.get_cache = AsyncMock(side_effect=[state, page2])
+        mock_rc.set_cache = AsyncMock()
+
+        post_resp = AsyncMock()
+        post_resp.json = AsyncMock(return_value={"ok": True})
+        post_ctx = AsyncMock()
+        post_ctx.__aenter__ = AsyncMock(return_value=post_resp)
+        post_ctx.__aexit__ = AsyncMock(return_value=False)
+        mock_session = MagicMock()
+        mock_session.post = MagicMock(return_value=post_ctx)
+        polling._session = mock_session
+
+        with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock), \
+             patch.object(polling.content_fetcher, "fetch_folo_timeline", new_callable=AsyncMock) as mock_fetch, \
+             patch.object(polling.ai_service, "generate_notification_content", new_callable=AsyncMock) as mock_ai, \
+             patch.object(polling.notification_service, "_create_telegraph_page", new_callable=AsyncMock) as mock_tg:
+            await polling._handle_next_page("cq-1", -100123, 303, "sub-folo", "99999")
+
+        mock_fetch.assert_not_called()
+        mock_ai.assert_not_called()
+        mock_tg.assert_not_called()
+
+        post_call = mock_session.post.call_args
+        assert "editMessageText" in post_call.args[0]
+        payload = post_call.kwargs["json"]
+        assert payload["message_id"] == 303
+        assert "Cached AI summary" in payload["text"]
+        assert "https://telegra.ph/cached" in payload["text"]
+        btn = payload["reply_markup"]["inline_keyboard"][1][0]
+        assert "next_page" in btn["callback_data"], "Should still have next_page button (cursor-page-3 exists)"
+
+        state_write = None
+        for call in mock_rc.set_cache.await_args_list:
+            if call.args[0] == "folo:page:sub-folo:99999:state":
+                state_write = call.args[1]
+                break
+        assert state_write is not None
+        assert state_write["page_num"] == 2
+        assert state_write["next_cursor"] == "cursor-page-3"
+
+    @pytest.mark.asyncio
+    async def test_cache_miss_fetches_calls_ai_and_telegraph(self):
+        """Page 2 not cached: fetch + AI + telegraph + cache + editMessageText."""
+        polling = self._make_polling()
+        state = {
+            "page_num": 1,
+            "next_cursor": "cursor-page-2",
+            "view": 0,
+            "view_category": "article",
+            "ai_style": "normal",
+            "name": "My Folo",
+            "folo_token": "tok",
+        }
+        mock_rc = MagicMock()
+        mock_rc.get_cache = AsyncMock(side_effect=[state, None])
+        mock_rc.set_cache = AsyncMock()
+
+        post_resp = AsyncMock()
+        post_resp.json = AsyncMock(return_value={"ok": True})
+        post_ctx = AsyncMock()
+        post_ctx.__aenter__ = AsyncMock(return_value=post_resp)
+        post_ctx.__aexit__ = AsyncMock(return_value=False)
+        mock_session = MagicMock()
+        mock_session.post = MagicMock(return_value=post_ctx)
+        polling._session = mock_session
+
+        fetched = {
+            "success": True,
+            "items": [{"entry_id": "e1", "title": "New Article", "summary": "Body"}],
+            "next_cursor": "cursor-page-3",
+        }
+
+        with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock), \
+             patch.object(polling.content_fetcher, "fetch_folo_timeline", new_callable=AsyncMock, return_value=fetched) as mock_fetch, \
+             patch.object(polling.ai_service, "generate_notification_content", new_callable=AsyncMock, return_value={"success": True, "content": "AI says hi"}) as mock_ai, \
+             patch.object(polling.notification_service, "_create_telegraph_page", new_callable=AsyncMock, return_value="https://telegra.ph/fresh") as mock_tg:
+            await polling._handle_next_page("cq-1", -100123, 303, "sub-folo", "99999")
+
+        mock_fetch.assert_awaited_once()
+        fetch_kwargs = mock_fetch.await_args.kwargs
+        assert fetch_kwargs["cursor"] == "cursor-page-2"
+        assert fetch_kwargs["limit"] == 5, "article view should fetch 5"
+        assert fetch_kwargs["view"] == 0
+        assert fetch_kwargs["unread_only"] is True
+        assert fetch_kwargs["token"] == "tok"
+
+        mock_ai.assert_awaited_once()
+        ai_ctx = mock_ai.await_args.args[0]
+        assert ai_ctx["data"]["items"] == fetched["items"]
+        assert ai_ctx["type"] == "folo"
+        assert ai_ctx["ai_style"] == "normal"
+
+        mock_tg.assert_awaited_once_with(
+            fetched["items"], "My Folo", "AI says hi", is_folo=True,
+        )
+
+        page_cache_written = False
+        for call in mock_rc.set_cache.await_args_list:
+            if call.args[0] == "folo:page:sub-folo:99999:2":
+                page_cache_written = True
+                cached = call.args[1]
+                assert cached["items"] == fetched["items"]
+                assert cached["ai_summary"] == "AI says hi"
+                assert cached["telegraph_url"] == "https://telegra.ph/fresh"
+                assert cached["cursor"] == "cursor-page-3"
+                break
+        assert page_cache_written, "Should have written page:2 cache"
+
+        post_payload = mock_session.post.call_args.kwargs["json"]
+        assert "AI says hi" in post_payload["text"]
+        assert "https://telegra.ph/fresh" in post_payload["text"]
+
+    @pytest.mark.asyncio
+    async def test_handle_next_page_does_not_call_trigger_endpoint(self):
+        """Must NOT POST /api/v1/subscriptions/{id}/trigger — that's the whole point of this refactor."""
+        polling = self._make_polling()
+        state = {
+            "page_num": 1,
+            "next_cursor": "cursor-page-2",
+            "view": 1,
+            "view_category": "social",
+            "ai_style": "normal",
+            "name": "F",
+            "folo_token": "tok",
+        }
+        page2 = {
+            "items": [{"entry_id": "e1", "title": "T"}],
+            "ai_summary": "S",
+            "telegraph_url": "",
+            "cursor": None,
+        }
+        mock_rc = MagicMock()
+        mock_rc.get_cache = AsyncMock(side_effect=[state, page2])
+        mock_rc.set_cache = AsyncMock()
+
+        post_resp = AsyncMock()
+        post_resp.json = AsyncMock(return_value={"ok": True})
+        post_ctx = AsyncMock()
+        post_ctx.__aenter__ = AsyncMock(return_value=post_resp)
+        post_ctx.__aexit__ = AsyncMock(return_value=False)
+        mock_session = MagicMock()
+        mock_session.post = MagicMock(return_value=post_ctx)
+        polling._session = mock_session
+
+        with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock), \
+             patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api, \
+             patch.object(polling.content_fetcher, "fetch_folo_timeline", new_callable=AsyncMock):
+            await polling._handle_next_page("cq-1", -100123, 303, "sub-folo", "99999")
+
+        mock_api.assert_not_called()
+        called_urls = [c.args[0] for c in mock_session.post.await_args_list]
+        assert all("editMessageText" in u for u in called_urls)
+        assert not any("trigger" in u for u in called_urls)
+
+    @pytest.mark.asyncio
+    async def test_last_page_response_removes_next_button(self):
+        """If new response has no next_cursor, keyboard should NOT have next_page button."""
+        polling = self._make_polling()
+        state = {
+            "page_num": 2,
+            "next_cursor": "cursor-page-3",
+            "view": 0,
+            "view_category": "article",
+            "ai_style": "normal",
+            "name": "F",
+            "folo_token": "tok",
+        }
+        page3 = {
+            "items": [{"entry_id": "e1", "title": "Last"}],
+            "ai_summary": "Done",
+            "telegraph_url": "",
+            "cursor": None,
+        }
+        mock_rc = MagicMock()
+        mock_rc.get_cache = AsyncMock(side_effect=[state, page3])
+        mock_rc.set_cache = AsyncMock()
+
+        post_resp = AsyncMock()
+        post_resp.json = AsyncMock(return_value={"ok": True})
+        post_ctx = AsyncMock()
+        post_ctx.__aenter__ = AsyncMock(return_value=post_resp)
+        post_ctx.__aexit__ = AsyncMock(return_value=False)
+        mock_session = MagicMock()
+        mock_session.post = MagicMock(return_value=post_ctx)
+        polling._session = mock_session
+
+        with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch.object(polling, "_answer_callback", new_callable=AsyncMock):
+            await polling._handle_next_page("cq-1", -100123, 303, "sub-folo", "99999")
+
+        payload = mock_session.post.call_args.kwargs["json"]
+        folo_row = payload["reply_markup"]["inline_keyboard"][1]
+        callbacks = [b["callback_data"] for b in folo_row]
+        assert not any("next_page" in c for c in callbacks), (
+            f"Last page should remove next_page button, got: {callbacks}"
+        )
+        assert any("undo_read" in c for c in callbacks), "undo_read should remain"
+
+    @pytest.mark.asyncio
+    async def test_initial_push_writes_page_cache_state_and_marker(self):
+        """After _send_telegram_notification, both page:N cache and state key exist."""
+        from unittest.mock import AsyncMock as _AM
+        mock_rc = MagicMock()
+        mock_rc.get_cache = AsyncMock(return_value=None)
+        mock_rc.set_cache = AsyncMock()
+        mock_rc.save_history = AsyncMock()
+
+        service = NotificationService()
+        service._call_telegram_api = _AM(return_value={"success": True, "message_id": 555})
+        service._create_telegraph_page = _AM(return_value="https://telegra.ph/page1")
+        service._edit_message_keyboard = _AM(return_value={"success": True})
+        service._save_history = _AM()
+
+        sub_data = {
+            "source": "My Folo",
+            "total": 5,
+            "items": [{"entry_id": "e1", "title": "T1"}, {"entry_id": "e2", "title": "T2"}],
+            "ai_summary": "AI page 1",
+            "folo_view": 0,
+            "folo_view_category": "article",
+            "folo_next_cursor": "cursor-page-2",
+        }
+        notify_data = {
+            "subscription_id": "sub-folo",
+            "type": "telegram",
+            "ai_style": "normal",
+            "config": {"folo_token": "tok"},
+            "data": sub_data,
+        }
+
+        with patch("app.services.notification_service.redis_client", mock_rc), \
+             patch("app.services.notification_service.settings") as mock_settings:
+            mock_settings.TELEGRAM_BOT_TOKEN = "test:token"
+            mock_settings.TELEGRAM_CHAT_ID = "-100123"
+            mock_settings.PROXY_URL = None
+            await service._send_telegram_notification(notify_data)
+
+        keys_written = [c.args[0] for c in mock_rc.set_cache.await_args_list]
+        assert "folo:page:sub-folo:555:1" in keys_written, f"page:1 cache not written, got {keys_written}"
+        assert "folo:page:sub-folo:555:state" in keys_written, f"state not written, got {keys_written}"
+        assert "folo:page:sub-folo:555" in keys_written, f"marker not written, got {keys_written}"
+
+        for call in mock_rc.set_cache.await_args_list:
+            if call.args[0] == "folo:page:sub-folo:555:state":
+                state = call.args[1]
+                assert state["page_num"] == 1
+                assert state["next_cursor"] == "cursor-page-2"
+                assert state["view"] == 0
+                assert state["view_category"] == "article"
+                assert state["name"] == "My Folo"
+                assert state["folo_token"] == "tok"
+            elif call.args[0] == "folo:page:sub-folo:555:1":
+                page1 = call.args[1]
+                assert page1["items"] == sub_data["items"]
+                assert page1["ai_summary"] == "AI page 1"
+                assert page1["telegraph_url"] == "https://telegra.ph/page1"
+                assert page1["cursor"] == "cursor-page-2"
+
+
 class TestFoloUndoReadBatching:
     """Regression test: confirm_undo must batch N entries into ONE Folo API call.
 

@@ -10,7 +10,9 @@ from app.core.redis_client import redis_client, ttl_until_midnight
 from app.services.ai_service import AIService
 from app.services.notification_service import NotificationService
 from app.services.rag_service import rag_service
-from app.services.content_fetcher import mark_folo_unread
+from app.services.content_fetcher import ContentFetcher, mark_folo_unread
+from app.services.notification_service import _build_folo_message_text
+from app.services.subscription_service import SubscriptionService
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,7 @@ class TelegramPolling:
         self.chat_id = settings.TELEGRAM_CHAT_ID
         self.ai_service = AIService()
         self.notification_service = NotificationService()
+        self.content_fetcher = ContentFetcher()
         self._running = False
         self._offset = 0
         self._session: Optional[aiohttp.ClientSession] = None
@@ -463,46 +466,107 @@ class TelegramPolling:
         )
 
     async def _handle_next_page(self, cq_id: str, chat_id: str, message_id: int, sub_id: str = "", page_identifier: str = ""):
+        """Next page: try per-page cache; on miss do fetch+AI+telegraph directly and editMessageText.
+        Bypasses /api/v1/subscriptions/{id}/trigger so we don't re-run the full pipeline."""
         if not sub_id or not page_identifier:
             await self._answer_callback(cq_id, "\u65e0\u6548\u53c2\u6570")
             return
 
-        cursor_key = f"folo:page:{sub_id}:{page_identifier}"
-        cursor_data = await redis_client.get_cache(cursor_key)
-        if not cursor_data:
+        state_key = f"folo:page:{sub_id}:{page_identifier}:state"
+        state = await redis_client.get_cache(state_key)
+        if not state:
             await self._answer_callback(cq_id, "\u5df2\u5230\u6700\u540e\u4e00\u9875")
             return
 
-        cursor = cursor_data.get("cursor")
-        if not cursor:
+        next_cursor = state.get("next_cursor")
+        if not next_cursor:
             await self._answer_callback(cq_id, "\u6ca1\u6709\u66f4\u591a\u5185\u5bb9")
             return
 
         await self._answer_callback(cq_id, "\u6b63\u5728\u52a0\u8f7d\u4e0b\u4e00\u9875...")
 
-        sub_data = await redis_client.get_subscription_data(sub_id)
-        if not sub_data:
-            await self._answer_callback(cq_id, "\u8ba2\u9605\u4e0d\u5b58\u5728")
-            return
+        current_page_num = state.get("page_num", 1)
+        next_page_num = current_page_num + 1
+        page_cache_key = f"folo:page:{sub_id}:{page_identifier}:{next_page_num}"
 
-        config = sub_data.get("config", {})
-        config["folo_cursor"] = cursor
-        folo_view = cursor_data.get("view")
-        if folo_view is not None:
-            config["folo_view"] = folo_view
-        folo_token = cursor_data.get("folo_token")
-        if folo_token:
-            config["folo_token"] = folo_token
-        config["custom_page_num"] = cursor_data.get("page_num", 1) + 1
-        sub_data["config"] = config
-
-        await redis_client.save_subscription_data(sub_id, sub_data)
-
-        result = await self._call_api("POST", f"/api/v1/subscriptions/{sub_id}/trigger")
-        if "detail" in result:
-            logger.error(f"\u4e0b\u4e00\u9875\u89e6\u53d1\u5931\u8d25 {sub_id}: {result}")
+        cached = await redis_client.get_cache(page_cache_key)
+        if cached and cached.get("items"):
+            items = cached["items"]
+            ai_summary = cached.get("ai_summary", "")
+            telegraph_url = cached.get("telegraph_url", "")
+            new_next_cursor = cached.get("cursor")
+            view_category = state.get("view_category", "default")
         else:
-            logger.info(f"\u4e0b\u4e00\u9875\u89e6\u53d1\u6210\u529f {sub_id}, cursor={cursor}")
+            folo_token = state.get("folo_token") or settings.FOLO_TOKEN
+            folo_view = state.get("view", 0)
+            view_category = SubscriptionService.FOLO_VIEW_CATEGORY.get(folo_view, "default")
+            limit = 5 if view_category == "article" else 50
+
+            result = await self.content_fetcher.fetch_folo_timeline(
+                token=folo_token, limit=limit, view=folo_view,
+                unread_only=True, cursor=next_cursor,
+            )
+            if not result.get("success"):
+                err_msg = result.get("error", "\u672a\u77e5\u9519\u8bef")
+                await self._answer_callback(cq_id, f"\u52a0\u8f7d\u5931\u8d25: {err_msg}")
+                return
+            items = result.get("items", [])
+            new_next_cursor = result.get("next_cursor")
+            if not items:
+                await self._answer_callback(cq_id, "\u5df2\u5230\u6700\u540e\u4e00\u9875")
+                return
+
+            source_name = state.get("name", "Folo \u65f6\u95f4\u7ebf")
+            ai_style = state.get("ai_style", "normal")
+            context = {
+                "data": {"items": items, "source": source_name, "folo_view_category": view_category},
+                "subscription_name": source_name,
+                "ai_style": ai_style,
+                "type": "folo",
+            }
+            ai_result = await self.ai_service.generate_notification_content(context)
+            ai_summary = ai_result.get("content", "") if ai_result.get("success") else ""
+            telegraph_url = await self.notification_service._create_telegraph_page(
+                items, source_name, ai_summary, is_folo=True,
+            )
+
+            await redis_client.set_cache(page_cache_key, {
+                "items": items,
+                "ai_summary": ai_summary,
+                "telegraph_url": telegraph_url,
+                "cursor": new_next_cursor,
+            }, ttl_until_midnight())
+
+        await redis_client.set_cache(state_key, {
+            **state,
+            "page_num": next_page_num,
+            "next_cursor": new_next_cursor,
+        }, ttl_until_midnight())
+
+        source_name = state.get("name", "Folo \u65f6\u95f4\u7ebf")
+        ai_style = state.get("ai_style", "normal")
+        text = _build_folo_message_text(source_name, len(items), ai_summary, telegraph_url)
+
+        has_more = bool(new_next_cursor)
+        markup = self._build_keyboard(
+            sub_id, ai_style, is_folo=True,
+            page_identifier=page_identifier if has_more else "",
+        )
+
+        url = f"https://api.telegram.org/bot{self.bot_token}/editMessageText"
+        async with self._session.post(url, json={
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text[:4096],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": markup,
+        }, timeout=15, proxy=settings.PROXY_URL) as resp:
+            edit_result = await resp.json()
+            if edit_result.get("ok"):
+                logger.info(f"\u6362\u9875\u6210\u529f page={next_page_num} msg_id={message_id}")
+            else:
+                logger.warning(f"\u6362\u9875\u7f16\u8f91\u5931\u8d25: {edit_result}")
 
     async def _send_message(self, chat_id: str, text: str, sub_id: str = "",
                             source: str = "", telegraph_url: str = "",
