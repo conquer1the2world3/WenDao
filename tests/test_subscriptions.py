@@ -252,3 +252,75 @@ def test_auth_required_when_configured():
         pytest.skip("API_KEYS未配置，跳过认证测试")
     response = client.post("/api/v1/subscriptions/", json={"name": "test", "type": "news"})
     assert response.status_code == 401
+
+
+def test_list_skips_subscriptions_with_invalid_type():
+    """Regression: stale subs with unknown type (e.g. 'lingowhale') must not 500 the whole list."""
+    valid_sub = {
+        "id": "valid-sub-id",
+        "name": "Valid Sub",
+        "type": "news",
+        "status": "active",
+        "config": {},
+        "notification_method": "telegram",
+        "ai_style": "normal",
+        "max_retries": 3,
+        "metadata": {},
+        "tags": [],
+    }
+    invalid_sub = {
+        "id": "bad-sub-id",
+        "name": "Stale Lingowhale",
+        "type": "lingowhale",
+        "status": "active",
+        "config": {},
+        "notification_method": "telegram",
+        "ai_style": "normal",
+        "max_retries": 3,
+        "metadata": {},
+        "tags": [],
+    }
+
+    async def fake_get_all_ids():
+        return ["valid-sub-id", "bad-sub-id"]
+
+    async def fake_get_data(sub_id):
+        return {"valid-sub-id": valid_sub, "bad-sub-id": invalid_sub}.get(sub_id)
+
+    with patch("app.api.subscriptions.redis_client.get_all_subscription_ids",
+               new_callable=AsyncMock, side_effect=fake_get_all_ids), \
+         patch("app.api.subscriptions.redis_client.get_subscription_data",
+               new_callable=AsyncMock, side_effect=fake_get_data):
+        response = client.get("/api/v1/subscriptions/")
+
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["total"] == 1, f"Expected only the valid sub, got total={data['total']}"
+    assert len(data["items"]) == 1
+    assert data["items"][0]["id"] == "valid-sub-id"
+    assert data["items"][0]["type"] == "news"
+
+
+def test_list_returns_empty_when_all_subs_invalid():
+    """All subs have invalid type: /list returns 200 with total=0, not 500."""
+    invalid_sub = {
+        "id": "bad-1",
+        "name": "Stale",
+        "type": "lingowhale",
+        "status": "active",
+        "config": {},
+        "notification_method": "telegram",
+        "ai_style": "normal",
+        "max_retries": 3,
+        "metadata": {},
+        "tags": [],
+    }
+
+    with patch("app.api.subscriptions.redis_client.get_all_subscription_ids",
+               new_callable=AsyncMock, return_value=["bad-1"]), \
+         patch("app.api.subscriptions.redis_client.get_subscription_data",
+               new_callable=AsyncMock, return_value=invalid_sub):
+        response = client.get("/api/v1/subscriptions/")
+
+    assert response.status_code == 200
+    assert response.json()["total"] == 0

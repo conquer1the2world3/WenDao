@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException, Depends, Query, status
 from typing import List, Optional
 import uuid
+import logging
 from datetime import datetime
 
 from app.schemas.subscription import (
@@ -13,6 +14,8 @@ from app.services.subscription_service import SubscriptionService
 from app.core.redis_client import redis_client
 from app.models.subscription import Subscription, SubscriptionStatus
 from app.api.auth import require_api_key
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 subscription_service = SubscriptionService()
@@ -90,9 +93,14 @@ async def list_subscriptions(
         all_subs = []
         for sub_id in ids:
             data = await redis_client.get_subscription_data(sub_id)
-            if data:
+            if not data:
+                continue
+            try:
                 sub = Subscription.from_dict(data)
-                all_subs.append(sub)
+            except (ValueError, KeyError) as e:
+                logger.warning(f"跳过无效订阅 {sub_id}: {e}")
+                continue
+            all_subs.append(sub)
 
         if filter_status:
             all_subs = [s for s in all_subs if s.status.value == filter_status]
