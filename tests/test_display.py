@@ -800,6 +800,9 @@ class TestFoloSubscribeConversation:
             assert polling._subscribe_sessions[123]["step"] == "ask_folo_token"
 
             await polling._handle_subscribe_conversation(123, "my-secret-token")
+            assert polling._subscribe_sessions[123]["step"] == "ask_schedule"
+
+            await polling._handle_subscribe_conversation(123, "1")
 
             assert 123 not in polling._subscribe_sessions
             mock_api.assert_called_once()
@@ -827,6 +830,9 @@ class TestFoloSubscribeConversation:
             mock_api.return_value = {"id": "sub-2"}
 
             await polling._handle_subscribe_conversation(456, "skip")
+            assert polling._subscribe_sessions[456]["step"] == "ask_schedule"
+
+            await polling._handle_subscribe_conversation(456, "1")
 
             method, path, body = mock_api.call_args[0]
             assert body["config"]["folo_view"] == "all"
@@ -865,6 +871,115 @@ class TestFoloSubscribeConversation:
             await polling._handle_subscribe_conversation(111, "garbage")
             assert polling._subscribe_sessions[111]["step"] == "ask_folo_view"
             assert "folo_view" not in polling._subscribe_sessions[111]["data"]
+
+
+class TestNewsFoloScheduleUI:
+    """news/folo subscriptions get an interactive schedule step like reminder."""
+
+    @pytest.mark.asyncio
+    async def test_news_flow_goes_to_schedule_after_notification(self):
+        """After ask_notification, news goes to ask_schedule (not direct create)."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {
+            1: {"step": "ask_notification", "data": {
+                "name": "N", "type": "news", "ai_style": "normal",
+            }}
+        }
+
+        with patch.object(polling, "_send_text", new_callable=AsyncMock), \
+             patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api:
+            await polling._handle_subscribe_conversation(1, "telegram")
+
+        assert polling._subscribe_sessions[1]["step"] == "ask_schedule"
+        mock_api.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_news_manual_schedule_creates_without_cron(self):
+        """Schedule choice '1' (manual) creates subscription with no cron_expression."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {
+            2: {"step": "ask_schedule", "data": {
+                "name": "N", "type": "news", "ai_style": "normal",
+                "notification_method": "telegram",
+            }}
+        }
+
+        with patch.object(polling, "_send_text", new_callable=AsyncMock), \
+             patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"id": "sub-n"}
+            await polling._handle_subscribe_conversation(2, "1")
+
+        method, path, body = mock_api.call_args[0]
+        assert body["type"] == "news"
+        assert "cron_expression" not in body or body.get("cron_expression") is None
+
+    @pytest.mark.asyncio
+    async def test_news_daily_schedule_builds_cron(self):
+        """Schedule '2' → ask_daily_time → '09:30' produces cron '30 9 * * *'."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {
+            3: {"step": "ask_schedule", "data": {
+                "name": "N", "type": "news", "ai_style": "normal",
+                "notification_method": "telegram",
+            }}
+        }
+
+        with patch.object(polling, "_send_text", new_callable=AsyncMock), \
+             patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"id": "sub-n"}
+            await polling._handle_subscribe_conversation(3, "2")
+            assert polling._subscribe_sessions[3]["step"] == "ask_daily_time"
+            await polling._handle_subscribe_conversation(3, "09:30")
+
+        method, path, body = mock_api.call_args[0]
+        assert body["cron_expression"] == "30 9 * * *", f"Expected '30 9 * * *', got {body.get('cron_expression')}"
+
+    @pytest.mark.asyncio
+    async def test_folo_cron_schedule_after_token(self):
+        """Folo: after token → ask_schedule → '3' → custom cron creates with that cron."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {
+            4: {"step": "ask_folo_token", "data": {
+                "name": "F", "type": "folo", "ai_style": "normal",
+                "notification_method": "telegram", "folo_view": "articles",
+            }}
+        }
+
+        with patch.object(polling, "_send_text", new_callable=AsyncMock), \
+             patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api:
+            mock_api.return_value = {"id": "sub-f"}
+            await polling._handle_subscribe_conversation(4, "skip")
+            assert polling._subscribe_sessions[4]["step"] == "ask_schedule"
+            await polling._handle_subscribe_conversation(4, "3")
+            assert polling._subscribe_sessions[4]["step"] == "ask_cron_expr"
+            await polling._handle_subscribe_conversation(4, "0 */2 * * *")
+
+        method, path, body = mock_api.call_args[0]
+        assert body["type"] == "folo"
+        assert body["cron_expression"] == "0 */2 * * *"
+
+    @pytest.mark.asyncio
+    async def test_schedule_invalid_choice_stays(self):
+        """Invalid schedule choice keeps step at ask_schedule."""
+        polling = TelegramPolling()
+        polling.bot_token = "test:token"
+        polling._subscribe_sessions = {
+            5: {"step": "ask_schedule", "data": {
+                "name": "N", "type": "news", "ai_style": "normal",
+                "notification_method": "telegram",
+            }}
+        }
+
+        with patch.object(polling, "_send_text", new_callable=AsyncMock), \
+             patch.object(polling, "_call_api", new_callable=AsyncMock) as mock_api:
+            await polling._handle_subscribe_conversation(5, "9")
+
+        assert polling._subscribe_sessions[5]["step"] == "ask_schedule"
+        mock_api.assert_not_called()
 
 
 class TestListShowsType:
@@ -914,6 +1029,7 @@ class TestListShowsType:
             mock_api.return_value = {"id": "sub-99"}
 
             await polling._handle_subscribe_conversation(42, "skip")
+            await polling._handle_subscribe_conversation(42, "1")
 
             method, path, body = mock_api.call_args[0]
             assert body["type"] == "folo", "API request body must contain type=folo"

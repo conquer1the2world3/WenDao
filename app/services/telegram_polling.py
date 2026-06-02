@@ -915,7 +915,7 @@ class TelegramPolling:
                     "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-7")
                 return
 
-            await self._create_subscription(chat_id, session)
+            await self._ask_schedule(chat_id, session)
 
         elif step == "ask_reminder_message":
             session["data"]["reminder_message"] = text.strip()
@@ -1000,7 +1000,38 @@ class TelegramPolling:
             token = text.strip()
             if token.lower() not in ("\u8df3\u8fc7", "skip", "\u9ed8\u8ba4"):
                 session["data"]["folo_token"] = token
-            await self._create_subscription(chat_id, session)
+            await self._ask_schedule(chat_id, session)
+
+        elif step == "ask_schedule":
+            choice = text.strip()
+            if choice == "1":
+                session["data"]["cron_expression"] = None
+                await self._create_subscription(chat_id, session)
+            elif choice == "2":
+                session["step"] = "ask_daily_time"
+                await self._send_text(chat_id,
+                    "\u8bf7\u8f93\u5165\u6bcf\u5929\u51e0\u70b9\u89e6\u53d1\uff1f\n"
+                    "\u683c\u5f0f\uff1aHH:MM\uff08\u4f8b\u5982 09:00\uff09")
+            elif choice == "3":
+                session["step"] = "ask_cron_expr"
+                await self._send_text(chat_id,
+                    "\u8bf7\u8f93\u5165 Cron \u8868\u8fbe\u5f0f\uff1a\n"
+                    "\u4f8b\u5982\uff1a0 9 * * * \u2014 \u6bcf\u5929 9:00\n"
+                    "\u4f8b\u5982\uff1a0 */2 * * * \u2014 \u6bcf 2 \u5c0f\u65f6\n"
+                    "\u5728\u7ebf\u751f\u6210\u5de5\u5177\uff1ahttps://crontab.guru")
+            else:
+                await self._send_text(chat_id, "\u65e0\u6548\u9009\u62e9\uff0c\u8bf7\u56de\u590d 1\u30012 \u6216 3")
+
+    async def _ask_schedule(self, chat_id: int, session: dict):
+        """询问 news/folo 订阅的定时方式（复用 reminder 的 daily/cron 步骤）"""
+        session["step"] = "ask_schedule"
+        await self._send_text(chat_id,
+            "<b>\u521b\u5efa\u8ba2\u9605</b> \u2014 \u5b9a\u65f6\u8bbe\u7f6e\n\n"
+            "\u8bf7\u9009\u62e9\u62d3\u53d6\u9891\u7387\uff1a\n"
+            "1 \u2014 \u624b\u52a8\u89e6\u53d1\uff08\u9700\u8981\u65f6\u7528 /trigger\uff09\n"
+            "2 \u2014 \u6bcf\u5929\u5b9a\u65f6\uff08\u6bcf\u5929\u56fa\u5b9a\u65f6\u95f4\u62d3\u53d6\uff09\n"
+            "3 \u2014 \u81ea\u5b9a\u4e49 Cron\uff08\u7cbe\u786e\u63a7\u5236\u62d3\u53d6\u9891\u7387\uff09\n\n"
+            "\u56de\u590d 1\u30012 \u6216 3")
 
     async def _create_subscription(self, chat_id: int, session: dict):
         """根据已收集的参数调用API创建订阅"""
