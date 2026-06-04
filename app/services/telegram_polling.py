@@ -154,6 +154,7 @@ class TelegramPolling:
         items = raw.get("items", [])
         source = raw.get("source", "资讯")
         telegraph_url = raw.get("telegraph_url", "")
+        skip_ai = bool(raw.get("skip_ai", False))
 
         cache_key = f"cache:ai:{sub_id}:{new_style}"
         cached = await redis_client.get_cache(cache_key)
@@ -161,6 +162,9 @@ class TelegramPolling:
             ai_summary = cached["content"]
             telegraph_url = cached.get("telegraph_url", telegraph_url)
             logger.info(f"\u6362\u98ce\u683c\u547d\u4e2d\u7f13\u5b58 new_style={new_style}")
+        elif skip_ai:
+            ai_summary = raw.get("ai_summary", "")
+            logger.info(f"订阅自带内容，跳过AI换风格: {sub_id}")
         else:
             items_text = ""
             for i, item in enumerate(items[:10]):
@@ -741,6 +745,18 @@ class TelegramPolling:
         ]
         await self._send_text(chat_id, "\n".join(lines))
 
+    TYPE_DISPLAY = {
+        "news": "news",
+        "folo": "folo",
+        "lingowhale": "语鲸日报",
+        "weather": "weather",
+        "stock": "stock",
+        "reminder": "reminder",
+        "monitoring": "monitoring",
+        "data_sync": "data_sync",
+        "custom": "custom",
+    }
+
     async def _cmd_list(self, chat_id: int, args: list):
         data = await self._call_api("GET", "/api/v1/subscriptions/")
         items = data.get("items", [])
@@ -751,7 +767,8 @@ class TelegramPolling:
         for s in items:
             sid = s["id"]
             name = s["name"]
-            sub_type = s.get("type", "?")
+            sub_type_raw = s.get("type", "?")
+            sub_type = self.TYPE_DISPLAY.get(sub_type_raw, sub_type_raw)
             style = s.get("ai_style", "normal")
             status = s.get("status", "unknown")
             lines.append(f"\u2022 <b>{name}</b>\n  ID: {sid}\n  {sub_type} | {style} | {status}")
@@ -765,11 +782,13 @@ class TelegramPolling:
         if "detail" in data:
             await self._send_text(chat_id, f"\u8ba2\u9605\u4e0d\u5b58\u5728: {data['detail']}")
             return
+        raw_type = data.get('type', '?')
+        type_display = self.TYPE_DISPLAY.get(raw_type, raw_type)
         lines = [
             f"<b>{data.get('name', '')}</b>",
             f"ID: {data['id']}",
             f"Status: {data.get('status', '?')}",
-            f"Type: {data.get('type', '?')}",
+            f"Type: {type_display}",
             f"Style: {data.get('ai_style', 'normal')}",
             f"Retry: {data.get('retry_count', 0)}/{data.get('max_retries', 3)}",
             f"Created: {data.get('created_at', '')[:10]}",
@@ -899,17 +918,18 @@ class TelegramPolling:
                 "\u8bf7\u8f93\u5165\u8ba2\u9605\u7c7b\u578b\uff1a\n"
                 "news  (\u65b0\u95fb\u8ba2\u9605\uff0c\u9ed8\u8ba4\u77e5\u4e4e\u70ed\u699c)\n"
                 "folo  (Folo RSS \u65f6\u95f4\u7ebf)\n"
+                "lingowhale  (\u8bed\u9cb8\u6bcf\u65e5\u4e13\u5c5e\u65e5\u62a5)\n"
                 "weather  (\u5929\u6c14)\n"
                 "stock  (\u80a1\u7968)\n"
                 "reminder  (\u63d0\u9192)\n"
                 "custom  (\u81ea\u5b9a\u4e49)\n\n"
-                "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-6")
+                "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-7")
 
         elif step == "ask_type":
-            type_map = {"1": "news", "2": "folo", "3": "weather", "4": "stock", "5": "reminder", "6": "custom"}
+            type_map = {"1": "news", "2": "folo", "3": "lingowhale", "4": "weather", "5": "stock", "6": "reminder", "7": "custom"}
             t = type_map.get(text.strip(), text.strip().lower())
-            if t not in ("news", "folo", "weather", "stock", "reminder", "custom"):
-                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / folo / weather / stock / reminder / custom")
+            if t not in ("news", "folo", "lingowhale", "weather", "stock", "reminder", "custom"):
+                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / folo / lingowhale / weather / stock / reminder / custom")
                 return
             session["data"]["type"] = t
             if t == "reminder":
@@ -977,6 +997,20 @@ class TelegramPolling:
                     "audios \u2014 \u97f3\u9891\n"
                     "notifications \u2014 \u901a\u77e5\n\n"
                     "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-7")
+                return
+
+            if session["data"].get("type") == "lingowhale":
+                session["step"] = "ask_lingowhale_limit"
+                await self._send_text(chat_id,
+                    "<b>\u521b\u5efa\u8bed\u9cb8\u8ba2\u9605</b>\n\n"
+                    "\u6bcf\u6b21\u63a8\u9001\u8981\u5305\u542b\u591a\u5c11\u671f\u65e5\u62a5\uff1f\n"
+                    "1 \u2014 \u4ec5\u4eca\u65e5 1 \u671f\uff08\u9ed8\u8ba4\uff09\n"
+                    "3 \u2014 \u8fd1 3 \u671f\n"
+                    "7 \u2014 \u8fd1 7 \u671f\n"
+                    "0 \u2014 \u5168\u90e8\u5386\u53f2\u65e5\u62a5\n\n"
+                    "\u9700\u8981\u4f7f\u7528\u670d\u52a1\u5668\u9ed8\u8ba4 token \u4e0e b-id\uff0c\u8bf7\u786e\u8ba4\u5728 .env \u4e2d\u5df2\u914d\u7f6e LINGOWHALE_*\u3002\n"
+                    "\u8fd8\u672a\u914d\u7f6e\u53ef\u8df3\u8fc7\uff0c\u540e\u7eed\u8c03\u7528 POST /api/v1/lingowhale/credentials \u52a8\u6001\u4e0a\u4f20\u3002\n\n"
+                    "\u56de\u590d\u6570\u5b57 0-30\uff0c\u6216\u76f4\u63a5\u56de\u590d 1")
                 return
 
             await self._ask_schedule(chat_id, session)
@@ -1066,6 +1100,19 @@ class TelegramPolling:
                 session["data"]["folo_token"] = token
             await self._ask_schedule(chat_id, session)
 
+        elif step == "ask_lingowhale_limit":
+            raw = text.strip()
+            try:
+                n = int(raw) if raw else 1
+            except ValueError:
+                await self._send_text(chat_id, "\u65e0\u6548\u6570\u5b57\uff0c\u8bf7\u56de\u590d 0-30 \u4e4b\u95f4\u7684\u6574\u6570\uff08\u6216 1\uff09")
+                return
+            if n < 0 or n > 30:
+                await self._send_text(chat_id, "\u8303\u56f4\u8d85\u51fa 0-30\uff0c\u8bf7\u91cd\u65b0\u8f93\u5165")
+                return
+            session["data"]["lingowhale_limit"] = n
+            await self._create_subscription(chat_id, session)
+
         elif step == "ask_schedule":
             choice = text.strip()
             if choice == "1":
@@ -1095,14 +1142,24 @@ class TelegramPolling:
             "1 \u2014 \u624b\u52a8\u89e6\u53d1\uff08\u9700\u8981\u65f6\u7528 /trigger\uff09\n"
             "2 \u2014 \u6bcf\u5929\u5b9a\u65f6\uff08\u6bcf\u5929\u56fa\u5b9a\u65f6\u95f4\u62d3\u53d6\uff09\n"
             "3 \u2014 \u81ea\u5b9a\u4e49 Cron\uff08\u7cbe\u786e\u63a7\u5236\u62d3\u53d6\u9891\u7387\uff09\n\n"
-            "\u56de\u590d 1\u30012 \u6216 3")
+                    "\u56de\u590d 1\u30012 \u6216 3")
 
     async def _create_subscription(self, chat_id: int, session: dict):
         """根据已收集的参数调用API创建订阅"""
+        sub_type = session["data"]["type"]
+        if sub_type == "news":
+            config = {"source": "zhihu_hotlist"}
+        elif sub_type == "lingowhale":
+            config = {
+                "lingowhale_limit": int(session["data"].get("lingowhale_limit", 1)),
+                "include_detail": True,
+            }
+        else:
+            config = {}
         body = {
             "name": session["data"]["name"],
-            "type": session["data"]["type"],
-            "config": {"source": "zhihu_hotlist"} if session["data"]["type"] == "news" else {},
+            "type": sub_type,
+            "config": config,
             "notification_method": session["data"]["notification_method"],
             "ai_style": session["data"]["ai_style"],
         }
@@ -1133,6 +1190,8 @@ class TelegramPolling:
                 lines.append(f"\u63d0\u9192: {session['data']['reminder_message']}")
             if session["data"].get("folo_view"):
                 lines.append(f"\u5185\u5bb9\u7c7b\u578b: {session['data']['folo_view']}")
+            if session["data"].get("lingowhale_limit") is not None:
+                lines.append(f"\u6bcf\u6b21\u671f\u6570: {session['data']['lingowhale_limit']}")
             if body.get("cron_expression"):
                 lines.append(f"\u5b9a\u65f6: {body['cron_expression']}")
             lines.append(f"ID: <code>{sid}</code>\n")

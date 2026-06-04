@@ -15,6 +15,7 @@ class SubscriptionTypeEnum(str, Enum):
     DATA_SYNC = "data_sync"
     MONITORING = "monitoring"
     FOLO = "folo"
+    LINGOWHALE = "lingowhale"
 
 class SubscriptionStatusEnum(str, Enum):
     """订阅状态枚举（Pydantic版本）"""

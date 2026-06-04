@@ -50,6 +50,13 @@ class Settings(BaseSettings):
     FOLO_API_URL: str = "https://api.folo.is"
     FOLO_TOKEN: str = ""
 
+    # 语鲸 (lingowhale.com) 数据源配置
+    LINGOWHALE_API_URL: str = "https://api-public.lingowhale.com/api/lingowhale/v1"
+    LINGOWHALE_USER_ID: str = ""
+    LINGOWHALE_TOKEN: str = ""
+    LINGOWHALE_AUTH_TOKEN: str = ""
+    LINGOWHALE_B_ID: str = ""
+
     # 代理配置（用于 aiohttp 外部 API 调用）
     PROXY_URL: Optional[str] = Field(
         default_factory=lambda: os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")

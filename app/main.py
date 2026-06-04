@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import logging
 from contextlib import asynccontextmanager
 
-from app.api import subscriptions, webhooks, health, history, rag
+from app.api import subscriptions, webhooks, health, history, rag, lingowhale
 from app.core.config import settings
 from app.core.redis_client import redis_client
 from app.core.scheduler import scheduler
@@ -78,6 +78,7 @@ app.include_router(webhooks.router, prefix="/api/v1/webhooks", tags=["Webhook"])
 app.include_router(health.router, prefix="/api/v1/health", tags=["健康检查"])
 app.include_router(history.router, prefix="/api/v1/history", tags=["历史记录"])
 app.include_router(rag.router, prefix="/api/v1/rag", tags=["RAG查询"])
+app.include_router(lingowhale.router, prefix="/api/v1/lingowhale", tags=["语鲸"])
 
 @app.get("/")
 async def root():

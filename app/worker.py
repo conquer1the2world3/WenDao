@@ -38,18 +38,23 @@ async def process_subscription_queue():
                 if result.get("success") and result.get("needs_notification"):
                     notification_payload = result.get("data", {})
 
-                    ai_context = {
-                        "type": data.get("type"),
-                        "data": notification_payload,
-                        "subscription_name": data.get("name"),
-                        "ai_style": data.get("ai_style", "normal"),
-                        "ai_temperature": data.get("ai_temperature"),
-                        "ai_prompt_template": data.get("ai_prompt_template"),
-                    }
-                    ai_result = await ai_service.generate_notification_content(ai_context)
-                    if ai_result.get("success"):
-                        notification_payload["ai_summary"] = ai_result["content"]
-                        logger.info(f"AI内容生成成功: {subscription_id}")
+                    if data.get("type") == "reminder":
+                        notification_payload["ai_summary"] = notification_payload.get("reminder_message", "提醒事项")
+                    elif notification_payload.get("skip_ai") and notification_payload.get("ai_summary"):
+                        logger.info(f"订阅自带内容，跳过AI: {subscription_id}")
+                    else:
+                        ai_context = {
+                            "type": data.get("type"),
+                            "data": notification_payload,
+                            "subscription_name": data.get("name"),
+                            "ai_style": data.get("ai_style", "normal"),
+                            "ai_temperature": data.get("ai_temperature"),
+                            "ai_prompt_template": data.get("ai_prompt_template"),
+                        }
+                        ai_result = await ai_service.generate_notification_content(ai_context)
+                        if ai_result.get("success"):
+                            notification_payload["ai_summary"] = ai_result["content"]
+                            logger.info(f"AI内容生成成功: {subscription_id}")
 
                     notification_data = {
                         "subscription_id": subscription_id,
