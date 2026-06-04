@@ -25,6 +25,7 @@ class SubscriptionType(str, Enum):
     DATA_SYNC = "data_sync"         # 数据同步
     MONITORING = "monitoring"       # 监控
     FOLO = "folo"                   # Folo RSS 订阅
+    LINGOWHALE = "lingowhale"       # 语鲸 (lingowhale.com) 每日专属日报
 
 class NotificationMethod(str, Enum):
     """通知方式"""

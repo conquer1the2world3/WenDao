@@ -49,6 +49,7 @@ class NotificationService:
                 "source": sub_data.get("source", ""),
                 "ai_style": notification_data.get("ai_style", "normal"),
                 "ai_summary": sub_data.get("ai_summary", ""),
+                "skip_ai": bool(sub_data.get("skip_ai", False)),
                 "items": items,
                 "items_count": len(items),
                 "telegraph_url": send_result.get("telegraph_url"),

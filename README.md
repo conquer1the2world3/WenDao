@@ -142,6 +142,7 @@ python3 -m pytest tests/ -v
 | `/api/v1/rag/query` | POST | RAG 自然语言查询 | 否 |
 | `/api/v1/rag/rebuild` | POST | 重建 RAG 索引 | 否 |
 | `/api/v1/rag/status` | GET | RAG 索引状态 | 否 |
+| `/api/v1/lingowhale/credentials` | POST | 动态更新语鲸凭证（无需重启） | 是 |
 | `/api/v1/health/` | GET | 基础健康检查 | 否 |
 | `/api/v1/health/detailed` | GET | 详细健康检查 | 否 |
 | `/api/v1/health/readiness` | GET | 就绪探针 | 否 |
@@ -193,6 +194,11 @@ python3 -m pytest tests/ -v
 | `PORT` | 8000 | 监听端口 |
 | `FOLO_API_URL` | https://api.folo.is | Folo API 地址 |
 | `FOLO_TOKEN` | — | Folo Session Token（登录 app.folo.is 后从 Cookie 获取） |
+| `LINGOWHALE_API_URL` | https://api-public.lingowhale.com/api/lingowhale/v1 | 语鲸 API 地址 |
+| `LINGOWHALE_TOKEN` | — | 浏览器请求头 `access-token`（必需，约 14 天有效） |
+| `LINGOWHALE_AUTH_TOKEN` | — | 浏览器请求头 `auth-token`（必需，约 30 天有效；留空默认与 `LINGOWHALE_TOKEN` 相同） |
+| `LINGOWHALE_B_ID` | — | 浏览器请求头 `b-id`（必需，**必须稳定不变**，否则 10010） |
+| `LINGOWHALE_USER_ID` | — | `user_id`（access-token JWT 的 `Uid` 字段；留空自动从 JWT 解析） |
 | `OPENAI_API_KEY` | — | Ollama/OpenAI API 密钥 |
 | `OPENAI_BASE_URL` | http://localhost:11434/v1/ | Ollama 端点 |
 | `OPENAI_MODEL` | deepseek-r1:14b | 模型名称 |
@@ -285,6 +291,63 @@ curl -X POST "http://localhost:8000/api/v1/subscriptions/" \
 
 需要在 `.env` 中配置 `FOLO_TOKEN`，或通过 `config.folo_token` 在订阅创建时传入。
 
+### 创建语鲸订阅
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/subscriptions/" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your_api_key_here" \
+  -d '{
+    "name": "语鲸每日专属日报",
+    "type": "lingowhale",
+    "config": {
+      "lingowhale_limit": 3,
+      "include_detail": true
+    },
+    "notification_method": "telegram",
+    "ai_style": "normal"
+  }'
+```
+
+需要在 `.env` 中配置 `LINGOWHALE_TOKEN` + `LINGOWHALE_AUTH_TOKEN` + `LINGOWHALE_B_ID`。获取方式：
+1. 浏览器登录 [lingowhale.com](https://lingowhale.com)，F12 → Network → 任意 `/lingowhale_daily/list` 请求 → Request Headers
+2. 复制 `access-token` 到 `LINGOWHALE_TOKEN`（约 14 天有效）
+3. 复制 `auth-token` 到 `LINGOWHALE_AUTH_TOKEN`（约 30 天有效；可与 `LINGOWHALE_TOKEN` 相同）
+4. 复制 `b-id` 到 `LINGOWHALE_B_ID`（**必须保持稳定**，不要随机生成）
+5. `LINGOWHALE_USER_ID` 可选；留空则自动从 `LINGOWHALE_TOKEN` 的 JWT payload `Uid` 字段解析
+
+### 动态更新凭证 (无需重启)
+
+#### 方式 A：API 端点
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/lingowhale/credentials" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your_api_key_here" \
+  -d '{
+    "token": "eyJhbGc...",
+    "b_id": "2820bda350df46dcb133b92b125a4977",
+    "persist": true
+  }'
+```
+
+`persist=true` 时写入 `.env`（重启后仍生效）；`false` 时仅运行时生效。
+
+#### 方式 B：交互式 CLI
+
+```bash
+python -m app.scripts.setup_lingowhale
+# 依次提示输入 access-token / auth-token / b-id, 立即用真实 API 验证
+```
+
+也支持命令行参数：
+```bash
+python -m app.scripts.setup_lingonghale --token eyJ... --b-id xxx --persist
+python -m app.scripts.setup_lingowhale --reset --persist
+```
+
+token 过期时（API 返回 `code: 10010 'login id token failure'`），重新按上述步骤从浏览器复制新值即可。
+
 ### 手动触发
 
 ```bash
@@ -297,7 +360,72 @@ curl -X POST "http://localhost:8000/api/v1/subscriptions/{id}/trigger" \
 收到推送后，消息底部有两个按钮：
 
 - **🔄 换风格** — 原地切换 AI 摘要风格（normal → humorous → detailed → concise → normal）
-- **🖼 查看图片** — 在消息线程下加载图片相册
+- **� 查看图片** — 在消息线程下加载图片相册
+
+### Telegram 交互命令
+
+Bot 还提供一组命令（与推送消息共用一个 `telegram_polling` 长轮询）：
+
+| 命令 | 说明 |
+|------|------|
+| `/subscribe` | 启动交互式创建订阅（一步步引导） |
+| `/list` | 列出当前所有订阅（含类型、风格、状态） |
+| `/status` | 显示系统状态（队列、健康） |
+| `/help` | 命令帮助 |
+
+#### `/subscribe` 流程
+
+发送 `/subscribe` 后，Bot 会按 5 步引导完成订阅创建，**任何时候输入 `cancel` 中断**：
+
+```
+1. 输入订阅名称: 我的语鲸日报
+2. 请选择类型: 3
+   1 = news        (新闻-知乎热榜)
+   2 = folo        (Folo RSS 时间线)
+   3 = lingowhale  (语鲸每日专属日报)  ← 新增
+   4 = weather
+   5 = stock
+   6 = reminder
+   7 = custom
+3. 请选择 AI 风格: 2
+   1 = concise   (极简)
+   2 = normal    (标准)
+   3 = detailed  (详细)
+   4 = humorous  (幽默)
+4. 请选择通知方式: 1
+   1 = telegram
+   2 = webhook
+5. (仅 lingowhale) 请选择每次期数: 3
+   0  = 全部历史日报
+   1+ = 最近 N 期
+   → 创建成功
+     名称: 我的语鲸日报
+     类型: lingowhale
+     风格: normal
+     通知: telegram
+     每次期数: 3
+     ID: xxxxxxxx
+```
+
+`/list` 显示示例：
+
+```
+订阅列表 (共 3 条)
+
+• 我的知乎热榜
+  ID: aaa
+  news | normal | active
+
+• 我的 Folo
+  ID: bbb
+  folo | detailed | active
+
+• 我的语鲸日报
+  ID: ccc
+  语鲸日报 | normal | active
+```
+
+**类型显示规则**：英文类型（`news`/`folo`/`weather` 等）原样透出，方便对照 API 文档；中文场景的 `lingowhale` 翻译为 `语鲸日报` 友好名。映射在 `TelegramPolling.TYPE_DISPLAY` 类常量中（fallback 模式，map 中没有就回退到原值）。
 
 ### RAG 查询历史
 
@@ -326,6 +454,7 @@ curl -X POST "http://localhost:8000/api/v1/rag/query" \
 | `monitoring` | 监控订阅 | 接口预留 |
 | `custom` | 自定义订阅 | 接口预留 |
 | `folo` | Folo RSS 时间线订阅 | 已实现 |
+| `lingowhale` | 语鲸 (lingowhale.com) 每日专属日报 | 已实现 |
 
 ## 开发指南
 

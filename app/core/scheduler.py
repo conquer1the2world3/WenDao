@@ -138,6 +138,8 @@ class Scheduler:
                         # 提醒类型跳过AI，直接用预设内容
                         notification_payload["ai_summary"] = notification_payload.get("reminder_message", "提醒事项")
                         logger.info(f"提醒订阅跳过AI: {subscription_id}")
+                    elif notification_payload.get("skip_ai") and notification_payload.get("ai_summary"):
+                        logger.info(f"订阅自带内容，跳过AI: {subscription_id}")
                     else:
                         ai_context = {
                             "type": subscription_data.get("type"),

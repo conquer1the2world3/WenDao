@@ -42,8 +42,21 @@ python3 -m pytest tests/test_subscriptions.py -v # subscription CRUD tests
   - Handles `thinking` field for reasoning models (deepseek-r1 outputs reasoning in a separate field).
   - 8 style presets in `STYLE_PRESETS` — 4 zh + 4 en (concise/normal/detailed/humorous). Each has `prompt`, `temperature`, `max_tokens`.
 - **Worker mode** (`WORKER_MODE=true`) is declared in docker-compose but `app.worker` module does not exist. Only the inline scheduler works.
-- **Telegram integration**: Polling service (`TelegramPolling`) handles inline button callbacks (change_style, show_images). Runs as asyncio task inside the app.
+- **Telegram integration**: Polling service (`TelegramPolling`) handles:
+  - Inline button callbacks: `change_style`, `show_images`, `unread`, pagination
+  - Slash commands: `/subscribe` (5-step interactive flow), `/list`, `/status`, `/help`
+  - `/subscribe` type map (1-7): `1=news, 2=folo, 3=lingowhale, 4=weather, 5=stock, 6=reminder, 7=custom`
+  - `ask_lingowhale_limit` step (after notification method, before create) — input 0-30 where 0=all history
+  - `_create_subscription` injects default `config = {"lingowhale_limit": N, "include_detail": True}` for lingowhale
+  - `TYPE_DISPLAY` class constant for /list + /status friendly names (English types stay raw for API traceability; `lingowhale → 语鲸日报`)
+  - Runs as asyncio task inside the app.
 - **Telegraph**: Pages auto-created for each notification to host collated content.
+- **Lingowhale (语鲸) integration**: Per-day digests via `app/services/content_fetcher.py`:
+  - Three auth headers: `access-token` + `auth-token` (both JWT, both required) + `b-id` (32-hex stable browser fingerprint, random fails 10010)
+  - `fetch_lingowhale_daily_all()` auto-paginates all pages via cursor
+  - `_flatten_lingowhale_detail_to_summary()` flattens detail `blocks`/`columnar_blocks`/`rec_reason` into AI-readable text — **mandatory** because list `summary` is only a 25-char blurb
+  - Config keys: `lingowhale_limit` (0=all), `lingowhale_max_pages` (50), `lingowhale_detail_max` (0=all), `lingowhale_page_size` (20), `include_detail` (default True)
+  - Dynamic credentials via `set_lingowhale_credentials()` (runtime) + `POST /api/v1/lingowhale/credentials` (API) + `app/scripts/setup_lingowhale.py` (CLI)
 
 ## API
 

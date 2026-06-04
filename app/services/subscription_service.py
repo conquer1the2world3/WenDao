@@ -4,7 +4,13 @@ from typing import Dict, Any
 
 from app.core.redis_client import redis_client
 from app.models.subscription import Subscription, SubscriptionStatus
-from app.services.content_fetcher import ContentFetcher, normalize_folo_view
+from app.services.content_fetcher import (
+    ContentFetcher,
+    fetch_lingowhale_daily,
+    fetch_lingowhale_daily_all,
+    fetch_lingowhale_daily_detail,
+    normalize_folo_view,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +94,8 @@ class SubscriptionService:
                 result = await self._process_monitoring_subscription(subscription_data)
             elif subscription_type == "folo":
                 result = await self._process_folo_subscription(subscription_data)
+            elif subscription_type == "lingowhale":
+                result = await self._process_lingowhale_subscription(subscription_data)
             else:
                 result = await self._process_custom_subscription(subscription_data)
             
@@ -190,6 +198,64 @@ class SubscriptionService:
             "success": False,
             "needs_notification": False,
             "error": result.get("error", "抓取失败"),
+        }
+
+    async def _process_lingowhale_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """处理语鲸每日专属日报订阅"""
+        config = data.get("config", {})
+        user_id = config.get("lingowhale_user_id") or None
+        requested_limit = int(config.get("lingowhale_limit") or 0)
+        include_detail = bool(config.get("include_detail", True))
+        max_pages = int(config.get("lingowhale_max_pages") or 50)
+        detail_max = int(config.get("lingowhale_detail_max") or 0)
+        page_size = int(config.get("lingowhale_page_size") or 20)
+
+        all_result = await fetch_lingowhale_daily_all(
+            user_id=user_id,
+            page_size=page_size,
+            max_pages=max_pages,
+            include_detail=include_detail,
+            detail_max_pages=detail_max,
+        )
+        if not all_result.get("success"):
+            return {
+                "success": False,
+                "needs_notification": False,
+                "error": all_result.get("error") or "语鲸列表抓取失败",
+            }
+
+        items = all_result.get("items", [])
+        if requested_limit and requested_limit > 0:
+            items = items[:requested_limit]
+
+        source_name = data.get("name", "语鲸每日日报")
+        sections: list = []
+        for i, entry in enumerate(items):
+            title = entry.get("title", "")
+            if len(title) > 80:
+                title = title[:80] + "..."
+            summary = entry.get("summary", "")
+            block = f"{i+1}. {title}"
+            if summary:
+                block += f"\n{summary}"
+            sections.append(block)
+
+        rendered = "\n\n---\n\n".join(sections) if sections else "今日暂无专属日报"
+
+        return {
+            "success": True,
+            "needs_notification": True,
+            "data": {
+                "source": source_name,
+                "total": len(items),
+                "items": items,
+                "summary": rendered,
+                "ai_summary": rendered,
+                "skip_ai": True,
+                "lingowhale_pages_fetched": all_result.get("pages_fetched", 0),
+                "lingowhale_has_more": all_result.get("has_more", False),
+                "lingowhale_subscribe_count": all_result.get("subscribe_count", 0),
+            },
         }
 
     async def _process_weather_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:

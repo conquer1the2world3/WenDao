@@ -238,3 +238,413 @@ async def mark_folo_unread(entry_id: str, token: Optional[str] = None) -> bool:
     except Exception as e:
         logger.warning(f"Folo 标记未读异常: {e}")
         return False
+
+
+def _decode_lingowhale_jwt(token: str) -> dict:
+    """解码语鲸 JWT payload (不验证签名)"""
+    if not token or token.count(".") < 2:
+        return {}
+    try:
+        import base64
+        payload_b64 = token.split(".")[1]
+        payload_b64 += "=" * (-len(payload_b64) % 4)
+        raw = base64.urlsafe_b64decode(payload_b64.encode("ascii"))
+        return json.loads(raw.decode("utf-8"))
+    except Exception as e:
+        logger.debug(f"语鲸 JWT 解析失败: {e}")
+        return {}
+
+
+# 语鲸 API 必需请求头 (基于浏览器抓包验证):
+#   access-token + auth-token + b-id(必须稳定) + u-id(从 JWT.Pid 派生) + web-site=web
+# 缺一即返回 code=10010 'login id token failure'
+def _build_lingowhale_auth_headers() -> dict:
+    """构造语鲸 API 请求头"""
+    token = settings.LINGOWHALE_TOKEN
+    if not token:
+        return {}
+    auth_token = settings.LINGOWHALE_AUTH_TOKEN or token
+    b_id = settings.LINGOWHALE_B_ID
+    if not b_id:
+        logger.warning("LINGOWHALE_B_ID 未配置, 语鲸 API 将返回 10010")
+
+    claims = _decode_lingowhale_jwt(token)
+    u_id = claims.get("Pid", "")
+
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "access-token": token,
+        "auth-token": auth_token,
+        "web-site": "web",
+    }
+    if b_id:
+        headers["b-id"] = b_id
+    if u_id:
+        headers["u-id"] = u_id
+    return headers
+
+
+def _resolve_lingowhale_user_id(user_id: Optional[str]) -> Optional[str]:
+    """解析 user_id: 参数 > LINGOWHALE_USER_ID > access-token JWT.Uid"""
+    if user_id:
+        return user_id
+    if settings.LINGOWHALE_USER_ID:
+        return settings.LINGOWHALE_USER_ID
+    claims = _decode_lingowhale_jwt(settings.LINGOWHALE_TOKEN)
+    return claims.get("Uid")
+
+
+def _mask_token(token: str) -> str:
+    if not token:
+        return ""
+    if len(token) <= 12:
+        return "***"
+    return f"{token[:4]}...{token[-4:]}"
+
+
+def set_lingowhale_credentials(
+    token: Optional[str] = None,
+    auth_token: Optional[str] = None,
+    b_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    persist: bool = False,
+) -> Dict[str, Any]:
+    """动态设置语鲸凭证, 立即生效, 可选持久化到 .env
+
+    Args:
+        token: access-token JWT (提供则更新)
+        auth_token: auth-token JWT (None=不改, 空串=同 token)
+        b_id: 浏览器 ID (提供则更新)
+        user_id: 用户 ID (None=不改, ""=清除)
+        persist: True 时把变更写入 .env 文件
+    """
+    updated: Dict[str, str] = {}
+    if token is not None:
+        if not token or token.count(".") != 2:
+            return {"success": False, "error": "token 格式无效 (应为 JWT 三段式)", "updated": {}}
+        claims = _decode_lingowhale_jwt(token)
+        if not claims:
+            return {"success": False, "error": "token JWT 解析失败", "updated": {}}
+        settings.LINGOWHALE_TOKEN = token
+        updated["LINGOWHALE_TOKEN"] = _mask_token(token)
+        if auth_token is None:
+            settings.LINGOWHALE_AUTH_TOKEN = token
+            updated["LINGOWHALE_AUTH_TOKEN"] = _mask_token(token)
+        if not user_id and claims.get("Uid"):
+            settings.LINGOWHALE_USER_ID = claims["Uid"]
+            updated["LINGOWHALE_USER_ID"] = claims["Uid"]
+    if auth_token is not None:
+        settings.LINGOWHALE_AUTH_TOKEN = auth_token or (token or settings.LINGOWHALE_TOKEN)
+        updated["LINGOWHALE_AUTH_TOKEN"] = _mask_token(settings.LINGOWHALE_AUTH_TOKEN)
+    if b_id is not None:
+        if not b_id:
+            return {"success": False, "error": "b_id 不能为空", "updated": updated}
+        settings.LINGOWHALE_B_ID = b_id
+        updated["LINGOWHALE_B_ID"] = b_id
+    if user_id is not None:
+        settings.LINGOWHALE_USER_ID = user_id
+        if user_id:
+            updated["LINGOWHALE_USER_ID"] = user_id
+        else:
+            updated["LINGOWHALE_USER_ID"] = "(cleared)"
+
+    if not updated:
+        return {"success": False, "error": "未提供任何字段 (至少传 token / b_id 之一)", "updated": {}}
+
+    if persist:
+        try:
+            _persist_credentials_to_env(updated)
+        except Exception as e:
+            logger.error(f"持久化到 .env 失败: {e}")
+            return {"success": False, "error": f"持久化失败: {e}", "updated": updated}
+
+    return {"success": True, "updated": updated}
+
+
+def _persist_credentials_to_env(updated_keys: Dict[str, str]) -> None:
+    """把更新过的 key 写入 .env (保留其他键)"""
+    import os
+    env_path = ".env"
+    real_values = {k: getattr(settings, k) for k in updated_keys.keys() if hasattr(settings, k)}
+    lines: list = []
+    if os.path.exists(env_path):
+        with open(env_path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    seen: set = set()
+    new_lines: list = []
+    for line in lines:
+        key = line.split("=", 1)[0].strip()
+        if key in real_values:
+            val = real_values[key]
+            quoted = f'"{val}"' if (val and any(c in val for c in [" ", "#"])) else val
+            new_lines.append(f"{key}={quoted}\n")
+            seen.add(key)
+        else:
+            new_lines.append(line)
+    for key, val in real_values.items():
+        if key in seen:
+            continue
+        quoted = f'"{val}"' if (val and any(c in val for c in [" ", "#"])) else val
+        new_lines.append(f"{key}={quoted}\n")
+    with open(env_path, "w", encoding="utf-8") as f:
+        f.writelines(new_lines)
+
+
+class LingowhaleAPIError(Exception):
+    pass
+
+
+def _check_lingowhale_response(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise LingowhaleAPIError(f"语鲸响应非 JSON 对象: {type(payload).__name__}")
+    code = payload.get("code")
+    if code != 0:
+        msg = payload.get("msg") or f"code={code}"
+        raise LingowhaleAPIError(f"语鲸 API 错误: {msg} (code={code})")
+    data = payload.get("data")
+    if data is None:
+        raise LingowhaleAPIError("语鲸响应缺少 data 字段")
+    return data
+
+
+async def fetch_lingowhale_daily(user_id: Optional[str] = None,
+                                cursor: Optional[str] = None,
+                                limit: int = 10) -> Dict[str, Any]:
+    """抓取语鲸每日专属日报列表 (lingowhale_daily/list)"""
+    token = settings.LINGOWHALE_TOKEN
+    if not token:
+        return {"success": False, "error": "语鲸 token 未配置 (LINGOWHALE_TOKEN)", "items": [], "count": 0}
+    uid = _resolve_lingowhale_user_id(user_id)
+    if not uid:
+        return {"success": False, "error": "语鲸 user_id 未知 (配置 LINGOWHALE_USER_ID 或在 access-token JWT 中含 Uid)", "items": [], "count": 0}
+    if not settings.LINGOWHALE_B_ID:
+        return {"success": False, "error": "语鲸 b-id 未配置 (LINGOWHALE_B_ID, 浏览器 F12 复制)", "items": [], "count": 0}
+
+    try:
+        import aiohttp
+        url = f"{settings.LINGOWHALE_API_URL.rstrip('/')}/lingowhale_daily/list"
+        headers = _build_lingowhale_auth_headers()
+        payload: Dict[str, Any] = {"user_id": uid, "limit": limit}
+        if cursor is not None:
+            payload["cursor"] = cursor
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload, headers=headers,
+                                    timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                text = await resp.text()
+                if resp.status != 200:
+                    logger.error(f"语鲸 API 返回非200状态: {resp.status}, {text[:200]}")
+                    return {"success": False, "error": f"HTTP {resp.status}", "items": [], "count": 0}
+                try:
+                    raw = json.loads(text)
+                except json.JSONDecodeError as e:
+                    logger.error(f"语鲸响应解析失败: {e}, {text[:200]}")
+                    return {"success": False, "error": f"JSON 解析失败: {e}", "items": [], "count": 0}
+
+        try:
+            data = _check_lingowhale_response(raw)
+        except LingowhaleAPIError as e:
+            logger.error(f"语鲸 daily/list 失败: {e}")
+            return {"success": False, "error": str(e), "items": [], "count": 0}
+
+        daily_list = data.get("daily_list") or []
+        items = []
+        for entry in daily_list[:limit] if limit else daily_list:
+            title = entry.get("title", "")
+            rec_reason = entry.get("rec_reason", "")
+            upper_time = entry.get("upper_time", 0)
+            daily_id = entry.get("daily_id", "")
+            surface_url = entry.get("surface_url", "")
+            voice_url = entry.get("voice_play_address", "")
+            user_sub_channel_cnt = entry.get("user_sub_channel_cnt", 0)
+            sub_channel_update_cnt = entry.get("sub_channel_update_cnt", 0)
+            group_topic_cnt = entry.get("group_topic_cnt", 0)
+            user_obj = entry.get("user") or {}
+            items.append({
+                "title": title,
+                "url": "",
+                "daily_id": daily_id,
+                "summary": rec_reason,
+                "image": surface_url,
+                "voice_url": voice_url,
+                "published_at": upper_time,
+                "user_sub_channel_cnt": user_sub_channel_cnt,
+                "sub_channel_update_cnt": sub_channel_update_cnt,
+                "group_topic_cnt": group_topic_cnt,
+                "user_nickname": user_obj.get("user_nickname", ""),
+            })
+
+        return {
+            "success": True,
+            "items": items,
+            "count": len(items),
+            "source": "lingowhale_daily",
+            "next_cursor": data.get("cursor") or None,
+            "has_more": bool(data.get("has_more")),
+            "subscribe_count": data.get("subscribe_count", 0),
+            "has_trigger_daily": bool(data.get("has_trigger_daily")),
+        }
+    except Exception as e:
+        logger.error(f"抓取语鲸每日日报失败: {e}")
+        return {"success": False, "error": str(e), "items": [], "count": 0}
+
+
+async def fetch_lingowhale_daily_all(
+    user_id: Optional[str] = None,
+    page_size: int = 20,
+    max_pages: int = 50,
+    include_detail: bool = False,
+    detail_max_pages: int = 0,
+) -> Dict[str, Any]:
+    """分页拉取所有语鲸日报 (自动跟随 cursor 直到 has_more=False)
+
+    Args:
+        user_id: 覆盖 LINGOWHALE_USER_ID
+        page_size: 每页条数 (服务端上限未知, 默认 20)
+        max_pages: 列表分页最大页数 (防失控, 默认 50)
+        include_detail: 是否顺带拉每条日报详情
+        detail_max_pages: 详情拉取的最大日报数 (0=全部; include_detail=True 时生效, 防 N+1 过载)
+    """
+    all_items: list = []
+    cursor: Optional[str] = None
+    pages_fetched = 0
+    final_has_more = False
+    final_subscribe_count = 0
+    last_error: Optional[str] = None
+
+    for _ in range(max_pages):
+        result = await fetch_lingowhale_daily(
+            user_id=user_id, cursor=cursor, limit=page_size,
+        )
+        if not result.get("success"):
+            last_error = result.get("error")
+            break
+        all_items.extend(result.get("items", []))
+        pages_fetched += 1
+        final_has_more = bool(result.get("has_more"))
+        final_subscribe_count = result.get("subscribe_count", 0)
+        if not final_has_more or not result.get("next_cursor"):
+            break
+        cursor = result.get("next_cursor")
+
+    if include_detail and all_items:
+        target = all_items
+        if detail_max_pages and detail_max_pages > 0:
+            target = all_items[:detail_max_pages]
+        for entry in target:
+            daily_id = entry.get("daily_id", "")
+            if not daily_id:
+                continue
+            detail = await fetch_lingowhale_daily_detail(daily_id)
+            if detail.get("success"):
+                detail_data = detail.get("data") or {}
+                inner = detail_data.get("lingowhale_daily") or detail_data
+                entry["detail"] = detail_data
+                entry["blocks"] = inner.get("blocks") or []
+                entry["columnar_blocks"] = inner.get("columnar_blocks") or []
+                entry["voice_play_address"] = inner.get("voice_play_address") or entry.get("voice_url", "")
+                entry["has_read"] = inner.get("has_read", entry.get("has_read", False))
+                entry["summary"] = _flatten_lingowhale_detail_to_summary(inner, entry.get("summary", ""))
+
+    return {
+        "success": True,
+        "items": all_items,
+        "count": len(all_items),
+        "source": "lingowhale_daily",
+        "pages_fetched": pages_fetched,
+        "has_more": final_has_more,
+        "subscribe_count": final_subscribe_count,
+        "error": last_error,
+    }
+
+
+def _flatten_lingowhale_detail_to_summary(
+    inner: Dict[str, Any], fallback: str = "",
+) -> str:
+    """将语鲸详情 (blocks/columnar_blocks/rec_reason) 拍平为 AI 可读的纯文本.
+
+    列表接口的 summary 只是 25 字摘要 (如 "你已获悉来自 11 个频道、52 篇文章的核心信息"),
+    真实内容藏在 detail.blocks[i].contents[j].entry_list[k] 里. 此函数把结构化数据
+    压成一段自然语言, 供后续 _process_lingowhale_subscription 的 AI 摘要步骤使用.
+    """
+    parts: list = []
+
+    rec_reason = (inner.get("rec_reason") or "").strip()
+    if rec_reason:
+        parts.append(f"导语: {rec_reason}")
+
+    columnar = inner.get("columnar_blocks") or []
+    if columnar:
+        pct_lines = [f"{b.get('theme','')} {b.get('percent','')}%" for b in columnar if b.get("theme")]
+        if pct_lines:
+            parts.append("主题分布: " + " | ".join(pct_lines))
+
+    for block in inner.get("blocks") or []:
+        theme = (block.get("theme") or "").strip()
+        if not theme:
+            continue
+        parts.append(f"\n【{theme}】")
+        for content in block.get("contents") or []:
+            for entry in content.get("entry_list") or []:
+                bold = (entry.get("bold_content") or "").strip()
+                body = (entry.get("content") or "").strip()
+                name = (entry.get("name") or "").strip()
+                line = ""
+                if bold:
+                    line += f"• {bold}"
+                if name and name != bold:
+                    line += f" ({name})" if line else f"• {name}"
+                if body:
+                    sep = " — " if line else "• "
+                    line += f"{sep}{body}"
+                if line:
+                    parts.append(line)
+
+    if not parts and fallback:
+        return fallback
+    return "\n".join(parts)
+
+
+async def fetch_lingowhale_daily_detail(daily_id: str) -> Dict[str, Any]:
+    """抓取语鲸每日日报详情 (lingowhale_daily/get)"""
+    token = settings.LINGOWHALE_TOKEN
+    if not token:
+        return {"success": False, "error": "语鲸 token 未配置 (LINGOWHALE_TOKEN)", "data": None}
+    if not daily_id:
+        return {"success": False, "error": "daily_id 不能为空", "data": None}
+    if not settings.LINGOWHALE_B_ID:
+        return {"success": False, "error": "语鲸 b-id 未配置 (LINGOWHALE_B_ID)", "data": None}
+
+    try:
+        import aiohttp
+        url = f"{settings.LINGOWHALE_API_URL.rstrip('/')}/lingowhale_daily/get"
+        headers = _build_lingowhale_auth_headers()
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json={"daily_id": daily_id}, headers=headers,
+                                    timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                text = await resp.text()
+                if resp.status != 200:
+                    logger.error(f"语鲸 daily/get 非200: {resp.status}, {text[:200]}")
+                    return {"success": False, "error": f"HTTP {resp.status}", "data": None}
+                try:
+                    raw = json.loads(text)
+                except json.JSONDecodeError as e:
+                    logger.error(f"语鲸 daily/get JSON 解析失败: {e}, {text[:200]}")
+                    return {"success": False, "error": f"JSON 解析失败: {e}", "data": None}
+
+        try:
+            data = _check_lingowhale_response(raw)
+        except LingowhaleAPIError as e:
+            logger.error(f"语鲸 daily/get 业务错误: {e}")
+            return {"success": False, "error": str(e), "data": None}
+
+        return {"success": True, "data": data}
+    except Exception as e:
+        logger.error(f"抓取语鲸每日日报详情失败: {e}")
+        return {"success": False, "error": str(e), "data": None}
