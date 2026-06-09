@@ -512,6 +512,25 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
     },
 }
 
+AUDIO_TRANSLATION_PROMPT: Dict[str, Any] = {
+    "prompt": (
+        "你是一位英语播客翻译助手。以下是一段英语播客的完整转录文本。\n"
+        "请生成一份供听电台时参考的摘要和词汇表：\n\n"
+        "📋 中文摘要：用一段话概括这期节目的核心内容（200字以内）\n\n"
+        "📝 重点词汇表：列出10-15个节目中出现的重要词汇、短语或表达，每项格式如下：\n"
+        "英文原文 — 中文释义\n"
+        "（可附简短例句，来自转录文本）\n\n"
+        "要求：\n"
+        "• 摘要要准确反映内容，不要编造\n"
+        "• 词汇选择要有学习价值（新闻常用词、地道表达、专业术语）\n"
+        "• 使用纯文本格式，不要Markdown\n\n"
+        "转录文本：\n"
+        "{transcription}"
+    ),
+    "temperature": 0.4,
+    "max_tokens": 1200,
+}
+
 
 def detect_language(items: list) -> str:
     text = ""
@@ -660,17 +679,29 @@ class AIService:
                     temperature = ai_temperature if ai_temperature is not None else preset["temperature"]
                     max_tokens = preset["max_tokens"]
                 elif is_folo:
-                    lang_key = "en" if language == "en" else "zh"
-                    view_params = FOLO_STYLE_PARAMS.get(folo_view_category, FOLO_STYLE_PARAMS["default"])
-                    lang_config = view_params[lang_key]
-                    style_params = lang_config["styles"].get(ai_style, lang_config["styles"]["normal"])
-                    prompt = lang_config["base_prompt"].format(
-                        style_instruction=style_params["instruction"],
-                        style_constraint=style_params["constraint"],
-                        data_str=data_str,
-                    )
-                    temperature = ai_temperature if ai_temperature is not None else style_params["temperature"]
-                    max_tokens = style_params["max_tokens"]
+                    transcription = context.get("transcription", "")
+                    if folo_view_category == "audio" and transcription:
+                        prompt = AUDIO_TRANSLATION_PROMPT["prompt"].format(
+                            transcription=transcription[:8000]
+                        )
+                        temperature = (
+                            ai_temperature
+                            if ai_temperature is not None
+                            else AUDIO_TRANSLATION_PROMPT["temperature"]
+                        )
+                        max_tokens = AUDIO_TRANSLATION_PROMPT["max_tokens"]
+                    else:
+                        lang_key = "en" if language == "en" else "zh"
+                        view_params = FOLO_STYLE_PARAMS.get(folo_view_category, FOLO_STYLE_PARAMS["default"])
+                        lang_config = view_params[lang_key]
+                        style_params = lang_config["styles"].get(ai_style, lang_config["styles"]["normal"])
+                        prompt = lang_config["base_prompt"].format(
+                            style_instruction=style_params["instruction"],
+                            style_constraint=style_params["constraint"],
+                            data_str=data_str,
+                        )
+                        temperature = ai_temperature if ai_temperature is not None else style_params["temperature"]
+                        max_tokens = style_params["max_tokens"]
                 else:
                     style_key = f"{language}_{ai_style}" if language == "en" else ai_style
                     preset = STYLE_PRESETS.get(style_key, STYLE_PRESETS.get(ai_style, STYLE_PRESETS["normal"]))

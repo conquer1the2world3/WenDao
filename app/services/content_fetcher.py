@@ -156,6 +156,26 @@ class ContentFetcher:
                         if media:
                             image = media[0].get("url", "")
                         entry_id = entry_data.get("id", "")
+                        audio_url = ""
+                        for att in (entry_data.get("attachments") or []):
+                            mime = (att.get("mime_type") or att.get("mimeType") or "").lower()
+                            att_url = att.get("url") or att.get("href") or ""
+                            if "audio" in mime or any(
+                                att_url.lower().endswith(ext)
+                                for ext in (".mp3", ".m4a", ".aac", ".ogg", ".wav")
+                            ):
+                                audio_url = att_url
+                                break
+                        if not audio_url:
+                            for enc in (entry_data.get("enclosures") or []):
+                                mime = (enc.get("mime_type") or enc.get("type") or "").lower()
+                                enc_url = enc.get("url") or enc.get("href") or ""
+                                if "audio" in mime or any(
+                                    enc_url.lower().endswith(ext)
+                                    for ext in (".mp3", ".m4a", ".aac", ".ogg", ".wav")
+                                ):
+                                    audio_url = enc_url
+                                    break
                         items.append({
                             "entry_id": entry_id,
                             "title": title,
@@ -164,6 +184,7 @@ class ContentFetcher:
                             "feed_title": feed_title,
                             "summary": summary[:500],
                             "image": image,
+                            "audio_url": audio_url,
                             "published_at": entry_data.get("publishedAt", ""),
                         })
 
