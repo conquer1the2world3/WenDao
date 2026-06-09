@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 from typing import Dict, Any
 
@@ -12,6 +13,7 @@ from app.services.content_fetcher import (
     normalize_folo_view,
     render_lingowhale_categorized_text,
 )
+from app.services.audio_transcription import AudioTranscriptionService, AudioTranscriptionError
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +188,29 @@ class SubscriptionService:
             items = result.get("items", [])
             next_cursor = result.get("next_cursor")
             source_name = data.get("name", "Folo 时间线")
+
+            if view_category == "audio":
+                transcription_svc = AudioTranscriptionService()
+                for item in items:
+                    audio_url = item.get("audio_url", "")
+                    if not audio_url:
+                        continue
+                    cache_key = "audio:transcription:" + hashlib.md5(audio_url.encode()).hexdigest()
+                    try:
+                        cached = await redis_client.get_cache(cache_key)
+                        if cached and cached.get("text"):
+                            item["transcription"] = cached["text"]
+                            logger.info(f"Transcription cache hit: {audio_url[:60]}")
+                        else:
+                            logger.info(f"Transcribing audio: {audio_url[:60]}")
+                            text = await transcription_svc.transcribe_from_url(audio_url)
+                            item["transcription"] = text
+                            await redis_client.set_cache(cache_key, {"text": text}, 7 * 24 * 3600)
+                    except (AudioTranscriptionError, ValueError) as e:
+                        logger.warning(f"Audio transcription failed for {audio_url[:60]}: {e}")
+                    except Exception as e:
+                        logger.warning(f"Unexpected transcription error: {e}")
+
             display_list = []
             for i, item in enumerate(items):
                 title = item.get("title", "")

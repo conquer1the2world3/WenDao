@@ -15,8 +15,34 @@ from app.services.content_fetcher import mark_folo_read
 logger = logging.getLogger(__name__)
 
 
+def _build_audio_message_text(source: str, ai_summary: str, telegraph_url: str) -> str:
+    ai_summary = _strip_markdown(ai_summary)
+    header = f"\U0001f3a7 <b>{source}</b>"
+    footer_lines = []
+    if telegraph_url:
+        footer_lines.append(f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u7ffb\u8bd1\u8be6\u60c5</a>")
+    footer = "\n".join(footer_lines)
+    lines = [header]
+    if ai_summary:
+        lines.append(f"\n{ai_summary}")
+    if footer:
+        lines.append(f"\n{footer}")
+    text = "\n".join(lines)
+    if len(text) > 4096:
+        overhead = len(header) + len(footer) + 2
+        max_summary_len = 4096 - overhead - 10
+        if max_summary_len > 50:
+            ai_summary = ai_summary[:max_summary_len]
+            lines = [header, f"\n{ai_summary}"]
+            if footer:
+                lines.append(f"\n{footer}")
+            text = "\n".join(lines)
+        else:
+            text = text[:4096]
+    return text
+
+
 def _build_folo_message_text(source: str, total: int, ai_summary: str, telegraph_url: str) -> str:
-    """Build the HTML text for a folo summary message, truncated to fit Telegram's 4096 limit."""
     ai_summary = _strip_markdown(ai_summary)
     header = f"\U0001f4ec <b>{source}</b>"
     if total > 0:
@@ -104,6 +130,7 @@ class NotificationService:
             items = sub_data.get("items", [])
             sub_id = data.get("subscription_id", "")
             is_folo = sub_data.get("folo_view_category") is not None
+            is_audio = sub_data.get("folo_view_category") == "audio"
 
             if not items:
                 result = await self._call_telegram_api(
@@ -113,9 +140,9 @@ class NotificationService:
                 return {**result, "message_ids": [result.get("message_id")] if result.get("success") else [], "telegraph_url": None}
 
             telegram_style = data.get("ai_style", "normal")
-            telegraph_url = await self._create_telegraph_page(items, source, ai_summary, is_folo=is_folo)
+            telegraph_url = await self._create_telegraph_page(items, source, ai_summary, is_folo=is_folo, is_audio=is_audio)
 
-            result1 = await self._send_summary_text(chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url, telegram_style, is_folo=is_folo)
+            result1 = await self._send_summary_text(chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url, telegram_style, is_folo=is_folo, is_audio=is_audio)
 
             ok = result1.get("success") or False
             msg_ids = []
@@ -201,9 +228,11 @@ class NotificationService:
             logger.warning(f"Telegram\u901a\u77e5\u53d1\u9001\u5f02\u5e38: {e}")
             return {"success": False, "error": f"Telegram\u901a\u77e5\u53d1\u9001\u5931\u8d25: {str(e)}", "message_ids": [], "telegraph_url": None}
 
-    async def _send_summary_text(self, chat_id: str, bot_token: str, sub_id: str, source: str, total: int, ai_summary: str, telegraph_url: str, style: str = "normal", is_folo: bool = False) -> dict:
+    async def _send_summary_text(self, chat_id: str, bot_token: str, sub_id: str, source: str, total: int, ai_summary: str, telegraph_url: str, style: str = "normal", is_folo: bool = False, is_audio: bool = False) -> dict:
         is_reminder = False
-        if is_folo:
+        if is_audio:
+            text = _build_audio_message_text(source, ai_summary, telegraph_url)
+        elif is_folo:
             text = _build_folo_message_text(source, total, ai_summary, telegraph_url)
         else:
             ai_summary = _strip_markdown(ai_summary)
@@ -294,7 +323,7 @@ class NotificationService:
             logger.warning(f"Telegram\u952e\u76d8\u7f16\u8f91\u5f02\u5e38: {e}")
             return {"success": False, "error": str(e)}
 
-    async def _create_telegraph_page(self, items: list, source: str, ai_summary: str = "", is_folo: bool = False) -> str:
+    async def _create_telegraph_page(self, items: list, source: str, ai_summary: str = "", is_folo: bool = False, is_audio: bool = False) -> str:
         try:
             import httpx
 
@@ -315,7 +344,53 @@ class NotificationService:
                 token = acct["result"]["access_token"]
 
                 nodes = []
-                if is_lingowhale:
+                if is_audio and items:
+                    item = items[0]
+                    item_title = item.get("title", "")
+                    item_url = item.get("url", "")
+                    audio_url = item.get("audio_url", "")
+                    author = item.get("author", "") or item.get("feed_title", "")
+                    published_at = item.get("published_at", "")
+                    summary_text = ai_summary
+                    vocab_text = ""
+                    if ai_summary:
+                        parts = ai_summary.split("\n\n", 1)
+                        summary_text = parts[0].strip()
+                        vocab_text = parts[1].strip() if len(parts) > 1 else ""
+                    nodes.append({"tag": "h3", "children": ["\U0001f4cb \u4e2d\u6587\u6458\u8981"]})
+                    nodes.append({"tag": "blockquote", "children": [summary_text or ai_summary]})
+                    nodes.append({"tag": "hr"})
+                    nodes.append({"tag": "h3", "children": ["\U0001f4dd \u91cd\u70b9\u8bcd\u6c47 / Key Vocabulary"]})
+                    if vocab_text:
+                        for line in vocab_text.splitlines():
+                            line = line.strip()
+                            if not line:
+                                continue
+                            if " — " in line or " - " in line:
+                                sep = " — " if " — " in line else " - "
+                                parts_v = line.split(sep, 1)
+                                nodes.append({
+                                    "tag": "p",
+                                    "children": [
+                                        {"tag": "b", "children": [parts_v[0].strip()]},
+                                        f" — {parts_v[1].strip()}",
+                                    ],
+                                })
+                            else:
+                                nodes.append({"tag": "p", "children": [line]})
+                    nodes.append({"tag": "hr"})
+                    nodes.append({"tag": "h3", "children": ["\U0001f3a7 \u8282\u76ee\u4fe1\u606f"]})
+                    if item_title:
+                        nodes.append({"tag": "p", "children": [{"tag": "b", "children": ["\u6807\u9898: "]}, item_title]})
+                    if author:
+                        nodes.append({"tag": "p", "children": [{"tag": "b", "children": ["\u6765\u6e90: "]}, author]})
+                    if published_at:
+                        nodes.append({"tag": "p", "children": [{"tag": "b", "children": ["\u53d1\u5e03: "]}, str(published_at)[:10]]})
+                    if item_url:
+                        nodes.append({"tag": "p", "children": [{"tag": "a", "attrs": {"href": item_url}, "children": ["\u67e5\u770b\u539f\u6587"]}]})
+                    if audio_url:
+                        nodes.append({"tag": "p", "children": [{"tag": "a", "attrs": {"href": audio_url}, "children": ["\u6536\u542c\u97f3\u9891"]}]})
+                elif is_lingowhale:
                     merged_groups: list = []
                     seen: dict = {}
                     for entry in items:
@@ -450,9 +525,10 @@ class NotificationService:
                             })
                         nodes.append({"tag": "hr"})
 
-                if is_lingowhale:
+                if is_audio:
+                    page_title = f"{source} - \u97f3\u9891\u6458\u8981"
+                elif is_lingowhale:
                     page_title = source
-                    page_title_suffix = ""
                 else:
                     page_title_suffix = "条内容" if is_folo else "条热门"
                     page_title = f"{source} - {len(items)}{page_title_suffix}"

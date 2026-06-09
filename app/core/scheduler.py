@@ -151,6 +151,10 @@ class Scheduler:
                             "ai_temperature": subscription_data.get("ai_temperature"),
                             "ai_prompt_template": subscription_data.get("ai_prompt_template"),
                         }
+                        if notification_payload.get("folo_view_category") == "audio":
+                            items_list = notification_payload.get("items", [])
+                            if items_list and items_list[0].get("transcription"):
+                                ai_context["transcription"] = items_list[0]["transcription"]
                         try:
                             ai_result = await self.ai_service.generate_notification_content(ai_context)
                             if ai_result.get("success"):
