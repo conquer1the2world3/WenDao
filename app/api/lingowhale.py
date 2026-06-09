@@ -14,6 +14,8 @@ class LingowhaleCredentialsRequest(BaseModel):
     auth_token: Optional[str] = Field(None, description="auth-token JWT (30 天有效, 留空默认与 token 相同)")
     b_id: Optional[str] = Field(None, description="浏览器 ID (必须稳定不变, F12 复制)")
     user_id: Optional[str] = Field(None, description="user_id (留空则从 token JWT.Uid 自动解析)")
+    guest_id: Optional[str] = Field(None, description="浏览器 guest-id (F12 Network 请求头, 语鲸服务端用它做辅助设备验证)")
+    trace_id: Optional[str] = Field(None, description="浏览器 trace-id (可选, 请求头 trace-id)")
     persist: bool = Field(False, description="True 时写入 .env (重启仍生效)")
 
 
@@ -23,16 +25,18 @@ async def set_credentials(body: LingowhaleCredentialsRequest):
 
     至少传 token 或 b_id 之一, 否则返回 400.
     """
-    if body.token is None and body.b_id is None and body.auth_token is None:
+    if body.token is None and body.b_id is None and body.auth_token is None and body.guest_id is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="至少传 token / auth_token / b_id 之一",
+            detail="至少传 token / auth_token / b_id / guest_id 之一",
         )
     result = set_lingowhale_credentials(
         token=body.token,
         auth_token=body.auth_token,
         b_id=body.b_id,
         user_id=body.user_id,
+        guest_id=body.guest_id,
+        trace_id=body.trace_id,
         persist=body.persist,
     )
     if not result.get("success"):

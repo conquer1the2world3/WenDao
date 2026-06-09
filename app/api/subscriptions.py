@@ -169,6 +169,9 @@ async def update_subscription(
 
     await redis_client.save_subscription_data(subscription_id, subscription.to_dict())
 
+    # 清除AI内容缓存，下次触发时重新用新配置生成
+    await redis_client.clear_cache_pattern(f"cache:ai:{subscription_id}:*")
+
     if subscription_update.status:
         await redis_client.set_subscription_status(
             subscription_id,
@@ -203,6 +206,9 @@ async def trigger_subscription(subscription_id: str, _=Depends(require_api_key))
         )
 
     subscription = Subscription.from_dict(raw)
+
+    # 手动触发时清除旧缓存，确保重新AI生成
+    await redis_client.clear_cache_pattern(f"cache:ai:{subscription_id}:*")
 
     subscription_data = {
         "id": subscription_id,
@@ -264,6 +270,9 @@ async def retry_subscription(subscription_id: str, _=Depends(require_api_key)):
     subscription = Subscription.from_dict(raw)
 
     await redis_client.clear_retry_count(subscription_id)
+
+    # 重试时清除旧缓存，确保重新AI生成
+    await redis_client.clear_cache_pattern(f"cache:ai:{subscription_id}:*")
 
     subscription_data = {
         "id": subscription_id,

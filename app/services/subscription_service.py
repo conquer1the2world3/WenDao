@@ -10,6 +10,7 @@ from app.services.content_fetcher import (
     fetch_lingowhale_daily_all,
     fetch_lingowhale_daily_detail,
     normalize_folo_view,
+    render_lingowhale_categorized_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,9 @@ class SubscriptionService:
                     "error": "订阅创建失败：无法加入队列"
                 }
                 
+        except asyncio.CancelledError:
+            logger.error("创建订阅被取消")
+            return {"success": False, "error": "创建订阅被取消"}
         except Exception as e:
             logger.error(f"创建订阅失败: {e}")
             return {
@@ -107,6 +111,14 @@ class SubscriptionService:
 
             return result
             
+        except asyncio.CancelledError:
+            logger.error(f"处理订阅 {subscription_id} 被取消")
+            await redis_client.set_subscription_status(
+                subscription_id,
+                SubscriptionStatus.FAILED.value,
+                {"error": "订阅处理被取消", "reason": "cancelled"}
+            )
+            return {"success": False, "error": "订阅处理被取消"}
         except Exception as e:
             logger.error(f"处理订阅 {subscription_id} 失败: {e}")
             await redis_client.set_subscription_status(
@@ -158,7 +170,12 @@ class SubscriptionService:
         view_category = self.FOLO_VIEW_CATEGORY.get(folo_view, "default")
         cursor = config.get("cursor")  # 来自分页的 cursor，可选
 
-        limit = 5 if view_category == "article" else 50
+        if view_category == "article":
+            limit = 5
+        elif view_category == "audio":
+            limit = 1
+        else:
+            limit = 50
         unread_only = True
 
         result = await self.content_fetcher.fetch_folo_timeline(
@@ -208,6 +225,10 @@ class SubscriptionService:
         max_pages = int(config.get("lingowhale_max_pages") or 50)
         detail_max = int(config.get("lingowhale_detail_max") or 0)
         page_size = int(config.get("lingowhale_page_size") or 20)
+        per_item_title_max = int(config.get("lingowhale_item_title_max") or 80)
+        per_item_content_max = int(config.get("lingowhale_item_content_max") or 200)
+        per_item_summary_max = int(config.get("lingowhale_item_summary_max") or 200)
+        use_ai = bool(config.get("lingowhale_use_ai", True))
 
         all_result = await fetch_lingowhale_daily_all(
             user_id=user_id,
@@ -227,34 +248,45 @@ class SubscriptionService:
         if requested_limit and requested_limit > 0:
             items = items[:requested_limit]
 
-        source_name = data.get("name", "语鲸每日日报")
-        sections: list = []
-        for i, entry in enumerate(items):
-            title = entry.get("title", "")
-            if len(title) > 80:
-                title = title[:80] + "..."
-            summary = entry.get("summary", "")
-            block = f"{i+1}. {title}"
-            if summary:
-                block += f"\n{summary}"
-            sections.append(block)
+        # AI 路径需要更多内容来准确分类，放宽截断限制
+        item_content_max = 500 if use_ai else per_item_content_max
 
-        rendered = "\n\n---\n\n".join(sections) if sections else "今日暂无专属日报"
+        for entry in items:
+            title = entry.get("title", "")
+            if len(title) > per_item_title_max:
+                entry["title"] = title[:per_item_title_max] + "..."
+            summary = entry.get("summary", "")
+            if len(summary) > per_item_summary_max:
+                entry["summary"] = summary[:per_item_summary_max] + "..."
+            for grp in entry.get("theme_groups") or []:
+                for e in grp.get("entries") or []:
+                    t = e.get("title", "")
+                    if len(t) > per_item_title_max:
+                        e["title"] = t[:per_item_title_max] + "..."
+                    c = e.get("content", "")
+                    if len(c) > item_content_max:
+                        e["content"] = c[:item_content_max] + "..."
+
+        source_name = data.get("name", "语鲸每日日报")
+        result_data: Dict[str, Any] = {
+            "source": source_name,
+            "total": len(items),
+            "items": items,
+            "lingowhale_pages_fetched": all_result.get("pages_fetched", 0),
+            "lingowhale_has_more": all_result.get("has_more", False),
+            "lingowhale_subscribe_count": all_result.get("subscribe_count", 0),
+        }
+
+        if not use_ai:
+            rendered = render_lingowhale_categorized_text(items)
+            result_data["summary"] = rendered
+            result_data["ai_summary"] = rendered
+            result_data["skip_ai"] = True
 
         return {
             "success": True,
             "needs_notification": True,
-            "data": {
-                "source": source_name,
-                "total": len(items),
-                "items": items,
-                "summary": rendered,
-                "ai_summary": rendered,
-                "skip_ai": True,
-                "lingowhale_pages_fetched": all_result.get("pages_fetched", 0),
-                "lingowhale_has_more": all_result.get("has_more", False),
-                "lingowhale_subscribe_count": all_result.get("subscribe_count", 0),
-            },
+            "data": result_data,
         }
 
     async def _process_weather_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:

@@ -291,19 +291,27 @@ def _build_lingowhale_auth_headers() -> dict:
 
     headers = {
         "Content-Type": "application/json",
+        "accept": "application/json, text/plain, */*",
+        "accept-language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
+            "Chrome/143.0.0.0 Safari/537.36"
         ),
         "access-token": token,
         "auth-token": auth_token,
         "web-site": "web",
+        "origin": "https://lingowhale.com",
+        "referer": "https://lingowhale.com/",
     }
     if b_id:
         headers["b-id"] = b_id
     if u_id:
         headers["u-id"] = u_id
+    if settings.LINGOWHALE_GUEST_ID:
+        headers["guest-id"] = settings.LINGOWHALE_GUEST_ID
+    if settings.LINGOWHALE_TRACE_ID:
+        headers["trace-id"] = settings.LINGOWHALE_TRACE_ID
     return headers
 
 
@@ -330,6 +338,8 @@ def set_lingowhale_credentials(
     auth_token: Optional[str] = None,
     b_id: Optional[str] = None,
     user_id: Optional[str] = None,
+    guest_id: Optional[str] = None,
+    trace_id: Optional[str] = None,
     persist: bool = False,
 ) -> Dict[str, Any]:
     """动态设置语鲸凭证, 立即生效, 可选持久化到 .env
@@ -339,6 +349,8 @@ def set_lingowhale_credentials(
         auth_token: auth-token JWT (None=不改, 空串=同 token)
         b_id: 浏览器 ID (提供则更新)
         user_id: 用户 ID (None=不改, ""=清除)
+        guest_id: 浏览器 guest-id (提供则更新; 语鲸服务端用它做辅助设备验证, 缺了可能 10010)
+        trace_id: trace-id (可选, 浏览器请求头 trace-id)
         persist: True 时把变更写入 .env 文件
     """
     updated: Dict[str, str] = {}
@@ -370,6 +382,20 @@ def set_lingowhale_credentials(
             updated["LINGOWHALE_USER_ID"] = user_id
         else:
             updated["LINGOWHALE_USER_ID"] = "(cleared)"
+    if guest_id is not None:
+        settings.LINGOWHALE_GUEST_ID = guest_id
+        if guest_id:
+            updated["LINGOWHALE_GUEST_ID"] = guest_id
+        else:
+            updated["LINGOWHALE_GUEST_ID"] = ""
+            updated["LINGOWHALE_GUEST_ID"] = "(cleared)"
+    if trace_id is not None:
+        settings.LINGOWHALE_TRACE_ID = trace_id
+        if trace_id:
+            updated["LINGOWHALE_TRACE_ID"] = trace_id
+        else:
+            settings.LINGOWHALE_TRACE_ID = ""
+            updated["LINGOWHALE_TRACE_ID"] = "(cleared)"
 
     if not updated:
         return {"success": False, "error": "未提供任何字段 (至少传 token / b_id 之一)", "updated": {}}
@@ -567,7 +593,13 @@ async def fetch_lingowhale_daily_all(
                 entry["columnar_blocks"] = inner.get("columnar_blocks") or []
                 entry["voice_play_address"] = inner.get("voice_play_address") or entry.get("voice_url", "")
                 entry["has_read"] = inner.get("has_read", entry.get("has_read", False))
-                entry["summary"] = _flatten_lingowhale_detail_to_summary(inner, entry.get("summary", ""))
+                rec_reason = (inner.get("rec_reason") or "").strip()
+                if rec_reason or inner.get("blocks"):
+                    entry["summary"] = _flatten_lingowhale_detail_to_summary(
+                        inner, fallback=rec_reason[:80] if rec_reason else "",
+                    )
+                entry["rec_reason"] = rec_reason
+                entry["theme_groups"] = _build_lingowhale_theme_groups(inner, daily_id=daily_id)
 
     return {
         "success": True,
@@ -581,6 +613,97 @@ async def fetch_lingowhale_daily_all(
     }
 
 
+def _build_lingowhale_theme_groups(inner: Dict[str, Any], daily_id: str = "") -> list:
+    """从语鲸详情 (blocks) 提取结构化的 theme → entries, 供 Telegraph 页面渲染
+
+    返回: [{"theme": str, "entries": [{"title", "source", "content", "image", "entry_id", "url"}]}, ...]
+    """
+    groups: list = []
+    for block in inner.get("blocks") or []:
+        theme = (block.get("theme") or "").strip()
+        if not theme:
+            continue
+        entries: list = []
+        for content in block.get("contents") or []:
+            for e in content.get("entry_list") or []:
+                title = (e.get("bold_content") or "").strip()
+                body = (e.get("content") or "").strip()
+                source = (e.get("name") or "").strip()
+                entry_id = (e.get("entry_id") or "").strip()
+                image = ""
+                surfaces = e.get("surface_url") or []
+                if isinstance(surfaces, list) and surfaces:
+                    # 使用最后一张图: 单图条目是频道头像(仅此可用),
+                    # 多图条目最后一张更可能是文章配图而非头像
+                    image = surfaces[-1]
+                elif isinstance(surfaces, str):
+                    image = surfaces
+                if not title and not body:
+                    continue
+                if title and body and title == body:
+                    body = ""
+                entry_url = ""
+                if daily_id and entry_id:
+                    entry_url = f"https://lingowhale.com/reader/web/{entry_id}?return=%2Fdaily-report%3Fdaily_id%3D{daily_id}"
+                entries.append({
+                    "title": title,
+                    "source": source,
+                    "content": body,
+                    "image": image,
+                    "entry_id": entry_id,
+                    "url": entry_url,
+                })
+        if entries:
+            groups.append({"theme": theme, "entries": entries})
+    return groups
+
+
+def render_lingowhale_categorized_text(items: list) -> str:
+    """聚合所有 items 的 theme_groups, 输出按主题分类、每条新闻一句话总结的纯文本
+
+    供 use_ai=False (skip_ai) 的 ai_summary / Telegram 预览使用
+    """
+    merged: list = []
+    seen_themes: dict = {}
+    for entry in items or []:
+        for grp in entry.get("theme_groups") or []:
+            theme = grp.get("theme", "")
+            if not theme:
+                continue
+            if theme not in seen_themes:
+                bucket = {"theme": theme, "entries": []}
+                seen_themes[theme] = bucket
+                merged.append(bucket)
+            for e in grp.get("entries") or []:
+                seen_themes[theme]["entries"].append(e)
+
+    if not merged:
+        title_lines = []
+        for entry in items or []:
+            t = (entry.get("title") or "").strip()
+            if t:
+                title_lines.append(f"• {t}")
+        if title_lines:
+            return "\n".join(title_lines)
+        return "今日暂无专属日报"
+
+    lines: list = []
+    for grp in merged:
+        lines.append(f"【{grp['theme']}】")
+        for e in grp["entries"]:
+            title = e.get("title", "").rstrip("。. ")
+            body = e.get("content", "").rstrip()
+            if title and body and title.rstrip("。.") == body.split("。")[0]:
+                line = f"• {title}"
+            elif title:
+                line = f"• {title} — {body[:60]}" if body else f"• {title}"
+            else:
+                line = f"• {body[:80]}"
+            lines.append(line)
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
 def _flatten_lingowhale_detail_to_summary(
     inner: Dict[str, Any], fallback: str = "",
 ) -> str:
@@ -591,10 +714,6 @@ def _flatten_lingowhale_detail_to_summary(
     压成一段自然语言, 供后续 _process_lingowhale_subscription 的 AI 摘要步骤使用.
     """
     parts: list = []
-
-    rec_reason = (inner.get("rec_reason") or "").strip()
-    if rec_reason:
-        parts.append(f"导语: {rec_reason}")
 
     columnar = inner.get("columnar_blocks") or []
     if columnar:

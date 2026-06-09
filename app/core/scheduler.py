@@ -94,6 +94,8 @@ class Scheduler:
                 
             logger.info("订阅状态检查完成")
             
+        except asyncio.CancelledError:
+            logger.error("检查订阅状态任务被取消")
         except Exception as e:
             logger.error(f"检查订阅状态时发生错误: {e}")
     
@@ -160,6 +162,7 @@ class Scheduler:
                     notification_data = {
                         "subscription_id": subscription_id,
                         "type": "telegram",
+                        "subscription_type": subscription_data.get("type"),
                         "ai_style": subscription_data.get("ai_style", "normal"),
                         "data": notification_payload,
                         "timestamp": datetime.now().isoformat()
@@ -186,6 +189,13 @@ class Scheduler:
                         {"reason": "max_retries_exceeded", "retry_count": new_retry_count}
                     )
                     
+        except asyncio.CancelledError:
+            logger.error(f"处理订阅 {subscription_id} 被取消")
+            await redis_client.set_subscription_status(
+                subscription_id,
+                "failed",
+                {"error": "订阅处理被取消", "reason": "cancelled"}
+            )
         except Exception as e:
             logger.error(f"处理订阅 {subscription_id} 时发生错误: {e}")
             # 增加重试计数

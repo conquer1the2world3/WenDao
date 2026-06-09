@@ -298,6 +298,22 @@ class RedisClient:
             logger.warning(f"缓存读取失败 {key}: {e}")
             return None
 
+    async def clear_cache_pattern(self, pattern: str) -> bool:
+        """清除匹配某个模式的所有缓存键"""
+        try:
+            cursor = 0
+            while True:
+                cursor, keys = await self.redis.scan(cursor=cursor, match=pattern, count=100)
+                if keys:
+                    await self.redis.delete(*keys)
+                    logger.debug(f"清除缓存: {pattern} -> {len(keys)} 个键")
+                if cursor == 0:
+                    break
+            return True
+        except Exception as e:
+            logger.warning(f"清除缓存失败 {pattern}: {e}")
+            return False
+
     def _get_timestamp(self) -> str:
         """获取当前时间戳"""
         return datetime.now().isoformat()

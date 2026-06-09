@@ -232,6 +232,102 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
     },
 }
 
+LINGOWHALE_STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
+    "concise": {
+        "prompt": (
+            "你是一个日报摘要助手。以下是一组来自多个信息源的新闻简报。\n"
+            "请通读所有内容，然后生成一份极简日报概览：\n"
+            "\n"
+            "📌 今日要点（一句话概括今天整体内容）\n"
+            "\n"
+            "【自行判断的主题】—— 一句话概括该领域今日动向\n"
+            "【另一主题】—— 一句话概括\n"
+            "\n"
+            "💡 一句话总结\n"
+            "\n"
+            "要求：\n"
+            "• 根据内容自行判断覆盖哪些主题，不要使用数据中已有的分类名称\n"
+            "• 不需要罗列具体新闻标题，专注概括性描述\n"
+            "• 直接输出，不要开头解释\n"
+            "• 不超过150字\n\n"
+            "{data_str}"
+        ),
+        "temperature": 0.3,
+        "max_tokens": 600,
+    },
+    "normal": {
+        "prompt": (
+            "你是一个日报摘要助手。以下是一组来自多个信息源的新闻简报。\n"
+            "请通读所有内容，然后按主题自行分类，生成一份日报摘要：\n"
+            "\n"
+            "输出格式：\n"
+            "📊 【分类名称】\n"
+            "一段话概括该领域今天的重要动态（不逐条列举新闻标题）\n"
+            "\n"
+            "📊 【另一分类名称】\n"
+            "一段话概括（格式同上）\n"
+            "\n"
+            "📌 整体小结：一句话总结今天的信息分布\n"
+            "\n"
+            "要求：\n"
+            "• 根据内容主题自己判断分类（如：科技、经济、社会、国际等），不要使用数据中已有的分类名称\n"
+            "• 每段摘要覆盖该分类的主要动态，不是罗列新闻标题\n"
+            "• 直接输出，不要多余开场白\n"
+            "• 不超过400字\n\n"
+            "{data_str}"
+        ),
+        "temperature": 0.4,
+        "max_tokens": 1000,
+    },
+    "detailed": {
+        "prompt": (
+            "你是一个深度日报分析助手。以下是一组来自多个信息源的新闻简报。\n"
+            "请通读所有内容，自行按主题分类，生成一份深度日报分析：\n"
+            "\n"
+            "📊 【分类名称】\n"
+            "2-3 段深入分析：该领域今天有哪些关键动态？反映了什么趋势？值得关注的是什么？\n"
+            "\n"
+            "📊 【另一分类名称】\n"
+            "同上格式\n"
+            "\n"
+            "📌 今日全景：一段话总结今天各领域之间的关联和信息格局\n"
+            "\n"
+            "要求：\n"
+            "• 根据内容自行分类，不要使用数据中已有的分类\n"
+            "• 每个分类输出分析性段落，不是罗列新闻标题\n"
+            "• 基于实际内容分析，不编造\n"
+            "• 不超过800字\n\n"
+            "{data_str}"
+        ),
+        "temperature": 0.5,
+        "max_tokens": 1600,
+    },
+    "humorous": {
+        "prompt": (
+            "你是一个风趣的日报评论员。以下是一组来自多个信息源的新闻简报。\n"
+            "请通读所有内容，用轻松幽默的语言写一段日报点评：\n"
+            "\n"
+            "😏 今日槽点：一句犀利的整体吐槽（30字内）\n"
+            "\n"
+            "【自行判断的主题】—— 一段有趣的领域点评（不罗列新闻）\n"
+            "\n"
+            "【另一主题】—— 一段点评\n"
+            "\n"
+            "👀 顺便一提：一句话带过其他值得注意的动向\n"
+            "\n"
+            "要求：\n"
+            "• 自行判断分类，不要用数据中已有的分类\n"
+            "• 点评基于实际内容，取趣味角度\n"
+            "• 不是罗列新闻标题，而是对整体内容做幽默点评\n"
+            "• 不要过于刻薄\n"
+            "• 不超过300字\n\n"
+            "{data_str}"
+        ),
+        "temperature": 0.5,
+        "max_tokens": 800,
+    },
+}
+
 
 FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
     "article": {
@@ -483,40 +579,73 @@ class AIService:
             language = "zh"
 
             is_folo = source_type == "folo"
+            is_lingowhale = source_type == "lingowhale"
             folo_view_category = data.get("folo_view_category", "default") if is_folo else None
 
             items_text = ""
-            for i, item in enumerate(items):
-                title = item.get("title", "")
-                summary = item.get("summary", "")
-                if is_folo:
-                    author = item.get("author", "")
-                    feed_title = item.get("feed_title", "")
-                    source_info = feed_title or author
+            total_items = len(items)
+
+            if is_lingowhale:
+                # 提取所有 theme_groups 中的单条新闻作为平坦列表，让AI自行分类
+                all_entries: list = []
+                for item in items:
+                    for grp in item.get("theme_groups") or []:
+                        for e in grp.get("entries") or []:
+                            all_entries.append({
+                                "title": e.get("title", ""),
+                                "content": e.get("content", ""),
+                                "source": e.get("source", ""),
+                            })
+                    # 如果没有 theme_groups（极少情况），使用 summary 字段
+                    if not item.get("theme_groups"):
+                        summary = item.get("summary", "")
+                        if summary:
+                            all_entries.append({"title": item.get("title", ""), "content": summary, "source": ""})
+
+                total_items = len(all_entries)
+                for i, e in enumerate(all_entries):
+                    title = (e.get("title") or "").strip()
+                    content = (e.get("content") or "").strip()
+                    source = (e.get("source") or "").strip()
                     items_text += f"{i+1}. {title}"
-                    if source_info:
-                        items_text += f" ({source_info})"
-                    if summary:
-                        items_text += f"\n   {summary[:200]}"
-                else:
-                    hot = item.get("hot", "")
-                    items_text += f"{i+1}. {title}"
-                    if hot:
-                        items_text += f" [{hot}]"
-                    if summary:
-                        items_text += f"\n   {summary[:120]}"
-                items_text += "\n"
+                    if source:
+                        items_text += f" ({source})"
+                    if content:
+                        # 提供更多内容给AI，让其能准确分类
+                        items_text += f"\n   {content[:300]}"
+                    items_text += "\n"
+            else:
+                for i, item in enumerate(items):
+                    title = item.get("title", "")
+                    summary = item.get("summary", "")
+                    if is_folo:
+                        author = item.get("author", "")
+                        feed_title = item.get("feed_title", "")
+                        source_info = feed_title or author
+                        items_text += f"{i+1}. {title}"
+                        if source_info:
+                            items_text += f" ({source_info})"
+                        if summary:
+                            items_text += f"\n   {summary[:200]}"
+                    else:
+                        hot = item.get("hot", "")
+                        items_text += f"{i+1}. {title}"
+                        if hot:
+                            items_text += f" [{hot}]"
+                        if summary:
+                            items_text += f"\n   {summary[:120]}"
+                    items_text += "\n"
 
             if language == "en":
                 data_str = (
                     f"Source: {subscription_name}\n"
-                    f"Total: {len(items)} items\n\n"
+                    f"Total: {total_items} items\n\n"
                     f"{items_text}"
                 )
             else:
                 data_str = (
                     f"来源：{subscription_name}\n"
-                    f"共 {len(items)} 条\n\n"
+                    f"共 {total_items} 条\n\n"
                     f"{items_text}"
                 )
 
@@ -525,7 +654,12 @@ class AIService:
                 temperature = ai_temperature or 0.7
                 max_tokens = 800
             else:
-                if is_folo:
+                if is_lingowhale:
+                    preset = LINGOWHALE_STYLE_PRESETS.get(ai_style, LINGOWHALE_STYLE_PRESETS["normal"])
+                    prompt = preset["prompt"].format(data_str=data_str)
+                    temperature = ai_temperature if ai_temperature is not None else preset["temperature"]
+                    max_tokens = preset["max_tokens"]
+                elif is_folo:
                     lang_key = "en" if language == "en" else "zh"
                     view_params = FOLO_STYLE_PARAMS.get(folo_view_category, FOLO_STYLE_PARAMS["default"])
                     lang_config = view_params[lang_key]
@@ -551,7 +685,7 @@ class AIService:
                 return {
                     "success": True,
                     "content": content,
-                    "type": "folo" if is_folo else "news",
+                    "type": "lingowhale" if is_lingowhale else ("folo" if is_folo else "news"),
                     "style": ai_style,
                     "usage": result.get("usage"),
                 }
@@ -569,17 +703,22 @@ class AIService:
         language = "zh"
         source_type = context.get("type", "news")
         is_folo = source_type == "folo"
+        is_lingowhale = source_type == "lingowhale"
         if items:
             top = items[0]
             if language == "en":
-                prefix = "Today's Pick" if is_folo else "Today's Hot"
+                prefix = "Today's Pick" if is_folo else ("Today's Daily" if is_lingowhale else "Today's Hot")
                 fallback = f"\U0001f4cc {prefix}: {top.get('title', '')}"
             else:
-                prefix = "今日精选" if is_folo else "今日热点"
+                prefix = "今日精选" if is_folo else ("今日日报" if is_lingowhale else "今日热点")
                 fallback = f"\U0001f4cc {prefix}：{top.get('title', '')}"
         else:
-            fallback = "\U0001f4ec Updated" if language == "en" else "\U0001f4ec 订阅已更新"
-        return {"success": True, "content": fallback, "type": "folo" if is_folo else "news"}
+            if language == "en":
+                fallback = "\U0001f4ec Updated" if not is_lingowhale else "\U0001f4ec Daily Digest"
+            else:
+                fallback = "\U0001f4ec 订阅已更新" if not is_lingowhale else "\U0001f4ec 日报已更新"
+        result_type = "lingowhale" if is_lingowhale else ("folo" if is_folo else "news")
+        return {"success": True, "content": fallback, "type": result_type}
 
     async def call_openai_api(self, prompt: str, max_tokens: Optional[int] = None, temperature: Optional[float] = None) -> Dict[str, Any]:
         if not settings.OPENAI_API_KEY:

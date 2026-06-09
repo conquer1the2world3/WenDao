@@ -415,7 +415,7 @@ async def test_lingowhale_subscription_processing_success():
             "id": "sub-lw-1",
             "name": "语鲸测试",
             "type": "lingowhale",
-            "config": {"lingowhale_limit": 0, "include_detail": True},
+            "config": {"lingowhale_limit": 0, "include_detail": True, "lingowhale_use_ai": False},
         })
 
         assert result["success"] is True
@@ -733,7 +733,7 @@ def test_lingowhale_flatten_to_summary_includes_themes_and_articles():
         ],
     }
     out = _flatten_lingowhale_detail_to_summary(inner, fallback="旧摘要")
-    assert "导语" in out and "GPT-5 正式发布" in out
+    assert "GPT-5 正式发布" in out
     assert "主题分布" in out and "AI技术进展 28%" in out
     assert "【AI技术进展】" in out
     assert "Claude 4 升级" in out and "Anthropic News" in out
@@ -783,7 +783,8 @@ async def test_lingowhale_daily_all_populates_flattened_summary():
     assert result["success"] is True
     assert result["count"] == 1
     item = result["items"][0]
-    assert "今日 AI 热点" in item["summary"]
+    assert "导语" not in item.get("summary", "")
+    assert "今日 AI 热点" in item.get("rec_reason", "")
     assert "头条" in item["summary"]
     assert "重要新闻" in item["summary"]
     assert item["blocks"][0]["theme"] == "AI"
@@ -839,6 +840,10 @@ async def test_tg_create_lingowhale_subscription_body():
     }
     await tp._handle_subscribe_conversation(chat_id=12345, text="3")
 
+    # 现在会先到 ask_schedule 步骤，选择 1=手动触发
+    assert tp._subscribe_sessions[12345]["step"] == "ask_schedule"
+    await tp._handle_subscribe_conversation(chat_id=12345, text="1")
+
     assert captured["method"] == "POST"
     assert captured["path"] == "/api/v1/subscriptions/"
     body = captured["body"]
@@ -882,6 +887,10 @@ async def test_tg_lingowhale_subscribe_full_flow():
     for user_input in ["我的语鲸日报", "3", "2", "1", "0"]:
         await tp._handle_subscribe_conversation(chat_id=99999, text=user_input)
         transitions.append((user_input, tp._subscribe_sessions.get(99999, {}).get("step", "?")))
+
+    # "0" 选择 lingowhale_limit 后进入 ask_schedule，选 1=手动触发
+    assert tp._subscribe_sessions.get(99999, {}).get("step") == "ask_schedule"
+    await tp._handle_subscribe_conversation(chat_id=99999, text="1")
 
     assert 99999 not in tp._subscribe_sessions
     assert len(captured["calls"]) == 1
@@ -956,8 +965,25 @@ async def test_lingowhale_subscription_sets_skip_ai():
     svc = SubscriptionService()
 
     fake_items = [
-        {"title": "06-02 日报已读", "summary": "导语+主题分布+文章列表", "daily_id": "abc"},
-        {"title": "06-01 日报已读", "summary": "导语二", "daily_id": "def"},
+        {
+            "title": "06-02 日报已读", "summary": "导语+主题分布+文章列表", "daily_id": "abc",
+            "theme_groups": [
+                {"theme": "AI前沿动态", "entries": [
+                    {"title": "Anthropic呼吁暂停先进AI研发", "source": "IT之家", "content": "Anthropic认为其模型或脱离人类控制。", "image": ""},
+                ]},
+                {"theme": "经济与民生", "entries": [
+                    {"title": "医保跨省共济", "source": "IT之家", "content": "医保个人账户实现跨省共济。", "image": ""},
+                ]},
+            ],
+        },
+        {
+            "title": "06-01 日报已读", "summary": "导语二", "daily_id": "def",
+            "theme_groups": [
+                {"theme": "AI前沿动态", "entries": [
+                    {"title": "另一期新闻", "source": "X", "content": "另一期内容。", "image": ""},
+                ]},
+            ],
+        },
     ]
     fake_fetch_result = {
         "success": True,
@@ -972,7 +998,7 @@ async def test_lingowhale_subscription_sets_skip_ai():
         result = await svc._process_lingowhale_subscription({
             "id": "sub-001",
             "name": "我的语鲸",
-            "config": {"lingowhale_limit": 1, "include_detail": True},
+            "config": {"lingowhale_limit": 1, "include_detail": True, "lingowhale_use_ai": False},
         })
 
     assert result["success"] is True
@@ -980,10 +1006,11 @@ async def test_lingowhale_subscription_sets_skip_ai():
     data = result["data"]
     assert data["skip_ai"] is True
     assert data["total"] == 1
-    assert "06-02 日报已读" in data["ai_summary"]
-    assert "导语+主题分布+文章列表" in data["ai_summary"]
+    assert "AI前沿动态" in data["ai_summary"], "ai_summary 应按主题分类"
+    assert "Anthropic呼吁暂停先进AI研发" in data["ai_summary"], "应包含第一期第一条新闻标题"
+    assert "医保跨省共济" in data["ai_summary"], "应包含第一期第二主题的标题"
     assert data["ai_summary"] == data["summary"]
-    assert "06-01" not in data["ai_summary"], "limit=1 应只取第一期"
+    assert "另一期新闻" not in data["ai_summary"], "limit=1 应只取第一期"
 
 
 @pytest.mark.asyncio
@@ -999,7 +1026,7 @@ async def test_lingowhale_subscription_empty_items_renders_fallback():
         result = await svc._process_lingowhale_subscription({
             "id": "sub-002",
             "name": "我的语鲸",
-            "config": {"lingowhale_limit": 0},
+            "config": {"lingowhale_limit": 0, "lingowhale_use_ai": False},
         })
 
     assert result["success"] is True
@@ -1026,3 +1053,118 @@ async def test_lingowhale_subscription_handles_fetch_failure():
     assert result["success"] is False
     assert result["needs_notification"] is False
     assert "10010" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_lingowhale_subscription_default_uses_ai():
+    """默认 lingowhale_use_ai=True：不预设 ai_summary、不设 skip_ai，让本地 AI 跑"""
+    from app.services.subscription_service import SubscriptionService
+    from unittest.mock import AsyncMock, patch
+
+    svc = SubscriptionService()
+    fake_items = [
+        {"title": "06-02 日报", "summary": "导语+主题分布+文章列表", "daily_id": "abc"},
+    ]
+    with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
+               new=AsyncMock(return_value={"success": True, "items": fake_items, "pages_fetched": 1, "has_more": False, "subscribe_count": 1})):
+        result = await svc._process_lingowhale_subscription({
+            "id": "sub-ai-1",
+            "name": "我的语鲸",
+            "config": {"lingowhale_limit": 1, "include_detail": True},
+        })
+
+    assert result["success"] is True
+    data = result["data"]
+    assert "skip_ai" not in data, "默认应让本地 AI 跑，不设 skip_ai"
+    assert "ai_summary" not in data, "默认不应预填 ai_summary"
+    assert "summary" not in data, "默认不应预填 summary"
+    assert data["items"] == fake_items, "items 原样透传给 AI/Telegraph"
+
+
+@pytest.mark.asyncio
+async def test_lingowhale_subscription_explicit_use_ai_skips_skip_ai():
+    """显式 lingowhale_use_ai=True 同默认：不设 skip_ai"""
+    from app.services.subscription_service import SubscriptionService
+    from unittest.mock import AsyncMock, patch
+
+    svc = SubscriptionService()
+    with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
+               new=AsyncMock(return_value={"success": True, "items": [], "pages_fetched": 0, "has_more": False, "subscribe_count": 0})):
+        result = await svc._process_lingowhale_subscription({
+            "id": "sub-ai-2",
+            "name": "我的语鲸",
+            "config": {"lingowhale_limit": 0, "lingowhale_use_ai": True},
+        })
+
+    assert result["success"] is True
+    assert "skip_ai" not in result["data"]
+
+
+@pytest.mark.asyncio
+async def test_lingowhale_subscription_truncates_item_summary():
+    """items 每条 summary 截短到 per_item_summary_max（默认 200）"""
+    from app.services.subscription_service import SubscriptionService
+    from unittest.mock import AsyncMock, patch
+
+    svc = SubscriptionService()
+    long_summary = "导语" + ("长内容" * 200)  # ~600 字符
+    fake_items = [
+        {"title": "06-02 日报", "summary": long_summary, "daily_id": "abc"},
+        {"title": "短条目", "summary": "短", "daily_id": "def"},
+    ]
+    with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
+               new=AsyncMock(return_value={"success": True, "items": fake_items, "pages_fetched": 1, "has_more": False, "subscribe_count": 2})):
+        result = await svc._process_lingowhale_subscription({
+            "id": "sub-trunc",
+            "name": "我的语鲸",
+            "config": {"lingowhale_limit": 0, "include_detail": True},
+        })
+
+    data = result["data"]
+    first_summary = data["items"][0]["summary"]
+    assert len(first_summary) <= 203, f"应截到 ~200 字符（+3 个...），实际 {len(first_summary)}"
+    assert first_summary.endswith("..."), "截断后应加 ... 后缀"
+    assert data["items"][1]["summary"] == "短", "未超长不应被截"
+
+
+@pytest.mark.asyncio
+async def test_lingowhale_subscription_custom_per_item_summary_max():
+    """自定义 lingowhale_item_summary_max 生效"""
+    from app.services.subscription_service import SubscriptionService
+    from unittest.mock import AsyncMock, patch
+
+    svc = SubscriptionService()
+    fake_items = [{"title": "t", "summary": "a" * 100, "daily_id": "x"}]
+    with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
+               new=AsyncMock(return_value={"success": True, "items": fake_items, "pages_fetched": 1, "has_more": False, "subscribe_count": 1})):
+        result = await svc._process_lingowhale_subscription({
+            "id": "sub-custom",
+            "name": "我的语鲸",
+            "config": {"lingowhale_limit": 0, "lingowhale_item_summary_max": 50},
+        })
+
+    data = result["data"]
+    assert len(data["items"][0]["summary"]) == 53, "50 + 3 个... 应为 53"
+    assert data["items"][0]["summary"] == "a" * 50 + "..."
+
+
+@pytest.mark.asyncio
+async def test_lingowhale_subscription_truncates_long_title():
+    """title 超过 80 字符时也截短"""
+    from app.services.subscription_service import SubscriptionService
+    from unittest.mock import AsyncMock, patch
+
+    svc = SubscriptionService()
+    long_title = "超长标题" * 30  # 120 字符
+    fake_items = [{"title": long_title, "summary": "s", "daily_id": "x"}]
+    with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
+               new=AsyncMock(return_value={"success": True, "items": fake_items, "pages_fetched": 1, "has_more": False, "subscribe_count": 1})):
+        result = await svc._process_lingowhale_subscription({
+            "id": "sub-title",
+            "name": "我的语鲸",
+            "config": {"lingowhale_limit": 0},
+        })
+
+    data = result["data"]
+    assert len(data["items"][0]["title"]) == 83, "80 + 3 个... 应为 83"
+    assert data["items"][0]["title"] == "超长标题" * 20 + "..."

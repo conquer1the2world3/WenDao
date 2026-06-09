@@ -34,11 +34,16 @@ class TelegramPolling:
         # {chat_id: {"step": str, "data": dict}} — 交互式创建订阅的会话状态
         self._subscribe_sessions: Dict[int, Dict] = {}
 
+    def _create_session(self) -> aiohttp.ClientSession:
+        """创建带 force_close 的 session，避免代理连接池返回过期连接"""
+        conn = aiohttp.TCPConnector(force_close=True)
+        return aiohttp.ClientSession(connector=conn)
+
     async def start(self):
         if not self.bot_token:
             logger.info("Telegram未配置，跳过轮询")
             return
-        self._session = aiohttp.ClientSession()
+        self._session = self._create_session()
         self._running = True
         logger.info("Telegram轮询服务已启动")
         asyncio.ensure_future(self._register_commands())
@@ -55,14 +60,20 @@ class TelegramPolling:
                 await self._poll_once()
             except asyncio.CancelledError:
                 break
+            except asyncio.TimeoutError:
+                logger.debug("Telegram轮询超时（预期行为），继续下一轮")
+            except aiohttp.ClientConnectionError as e:
+                logger.debug(f"Telegram轮询连接断开（代理空闲断开）: {e}")
+                await self._session.close()
+                self._session = self._create_session()
+                await asyncio.sleep(5)
             except Exception as e:
                 logger.warning(f"Telegram轮询异常: {e}")
-                # 连接断开后重建 session，避免持续阻塞
                 try:
                     await self._session.close()
                 except Exception:
                     pass
-                self._session = aiohttp.ClientSession()
+                self._session = self._create_session()
                 await asyncio.sleep(5)
 
     async def _poll_once(self):
@@ -166,22 +177,41 @@ class TelegramPolling:
             ai_summary = raw.get("ai_summary", "")
             logger.info(f"订阅自带内容，跳过AI换风格: {sub_id}")
         else:
+            sub_type = raw.get("type", "news")
             items_text = ""
-            for i, item in enumerate(items[:10]):
-                title = item.get("title", "")
-                hot = item.get("hot", "")
-                summary = item.get("summary", "")
-                items_text += f"{i+1}. {title}"
-                if hot:
-                    items_text += f" [{hot}]"
-                if summary:
-                    items_text += f"   背景：{summary[:120]}"
-                items_text += "\n"
+            if sub_type == "lingowhale":
+                all_entries: list = []
+                for item in items:
+                    for grp in item.get("theme_groups") or []:
+                        for e in grp.get("entries") or []:
+                            all_entries.append(e)
+                for i, e in enumerate(all_entries[:20]):
+                    title = (e.get("title") or "").strip()
+                    content = (e.get("content") or "").strip()
+                    source_name_ = (e.get("source") or "").strip()
+                    items_text += f"{i+1}. {title}"
+                    if source_name_:
+                        items_text += f" ({source_name_})"
+                    if content:
+                        items_text += f"\n   {content[:300]}"
+                    items_text += "\n"
+            else:
+                for i, item in enumerate(items[:10]):
+                    title = item.get("title", "")
+                    hot = item.get("hot", "")
+                    summary = item.get("summary", "")
+                    items_text += f"{i+1}. {title}"
+                    if hot:
+                        items_text += f" [{hot}]"
+                    if summary:
+                        items_text += f"   背景：{summary[:120]}"
+                    items_text += "\n"
 
             context = {
                 "data": {"items": items, "source": source},
                 "subscription_name": source,
                 "ai_style": new_style,
+                "type": sub_type,
             }
             ai_result = await self.ai_service.generate_notification_content(context)
             ai_summary = ai_result.get("content", "") if ai_result.get("success") else ""
@@ -504,7 +534,12 @@ class TelegramPolling:
             folo_token = state.get("folo_token") or settings.FOLO_TOKEN
             folo_view = state.get("view", 0)
             view_category = SubscriptionService.FOLO_VIEW_CATEGORY.get(folo_view, "default")
-            limit = 5 if view_category == "article" else 50
+            if view_category == "article":
+                limit = 5
+            elif view_category == "audio":
+                limit = 1
+            else:
+                limit = 50
 
             result = await self.content_fetcher.fetch_folo_timeline(
                 token=folo_token, limit=limit, view=folo_view,
@@ -728,6 +763,17 @@ class TelegramPolling:
         }, timeout=15, proxy=settings.PROXY_URL) as resp:
             await resp.json()
 
+    async def _send_text_with_return(self, chat_id: int, text: str) -> int:
+        url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        async with self._session.post(url, json={
+            "chat_id": chat_id, "text": text, "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }, timeout=15, proxy=settings.PROXY_URL) as resp:
+            result = await resp.json()
+            if result.get("ok"):
+                return result["result"]["message_id"]
+            raise RuntimeError(f"sendMessage failed: {result}")
+
     async def _cmd_help(self, chat_id: int, args: list):
         lines = [
             "<b>\u53ef\u7528\u547d\u4ee4\uff1a</b>",
@@ -784,15 +830,24 @@ class TelegramPolling:
             return
         raw_type = data.get('type', '?')
         type_display = self.TYPE_DISPLAY.get(raw_type, raw_type)
+        cron = data.get("cron_expression")
+        cron_display = cron or "无"
+        status = data.get('status', '?')
         lines = [
             f"<b>{data.get('name', '')}</b>",
             f"ID: {data['id']}",
-            f"Status: {data.get('status', '?')}",
+            f"Status: {status}",
             f"Type: {type_display}",
             f"Style: {data.get('ai_style', 'normal')}",
+            f"Cron: {cron_display}",
             f"Retry: {data.get('retry_count', 0)}/{data.get('max_retries', 3)}",
             f"Created: {data.get('created_at', '')[:10]}",
         ]
+        if status in ("failed", "retrying", "cancelled"):
+            detail = await self._call_api("GET", f"/api/v1/subscriptions/{args[0]}/status")
+            err = detail.get("status", {}).get("error") or detail.get("status", {}).get("reason")
+            if err:
+                lines.append(f"Error: {err}")
         await self._send_text(chat_id, "\n".join(lines))
 
     async def _cmd_trigger(self, chat_id: int, args: list):
@@ -869,14 +924,32 @@ class TelegramPolling:
             await self._send_text(chat_id, "\u7528\u6cd5\uff1a/rag &lt;\u95ee\u9898&gt;\n\u4f8b\u5982\uff1a/rag \u6628\u5929\u79d1\u6280\u5708\u6709\u4ec0\u4e48\u5927\u65b0\u95fb")
             return
         question = " ".join(args)
-        data = await self._call_api("POST", "/api/v1/rag/query", {"question": question, "top_k": 3})
-        answer = data.get("answer", "\u67e5\u8be2\u5931\u8d25")
-        sources = data.get("sources", [])
-        lines = [f"<b>RAG \u67e5\u8be2\u7ed3\u679c</b>\n", answer]
-        if sources:
-            lines.append(f"\n\u6765\u6e90: {', '.join(s['source'] for s in sources)}")
-            lines.append(f"Token: {data.get('tokens_used', 0)}")
-        await self._send_text(chat_id, "\n".join(lines))
+        try:
+            msg_id = await self._send_text_with_return(chat_id, "\U0001F50D \u6b63\u5728\u641c\u7d22\u5386\u53f2\u8bb0\u5f55...")
+        except Exception as e:
+            logger.warning(f"RAG\u8fdb\u5ea6\u6d88\u606f\u53d1\u9001\u5931\u8d25: {e}")
+            msg_id = None
+        try:
+            data = await self._call_api("POST", "/api/v1/rag/query", {"question": question, "top_k": 3})
+            answer = data.get("answer", "\u67e5\u8be2\u5931\u8d25")
+            sources = data.get("sources", [])
+            lines = [f"<b>RAG \u67e5\u8be2\u7ed3\u679c</b>\n", answer]
+            if sources:
+                source_names = [s['source'] for s in sources if s.get('source')]
+                if source_names:
+                    lines.append(f"\n\u6765\u6e90: {', '.join(dict.fromkeys(source_names))}")
+                lines.append(f"Token: {data.get('tokens_used', 0)}")
+            text = "\n".join(lines)
+            if msg_id:
+                await self._edit_message(chat_id, msg_id, text)
+            else:
+                await self._send_text(chat_id, text)
+        except Exception as e:
+            error_text = f"\u67e5\u8be2\u5931\u8d25: {e}"
+            if msg_id:
+                await self._edit_message(chat_id, msg_id, error_text)
+            else:
+                await self._send_text(chat_id, error_text)
 
     async def _cmd_health(self, chat_id: int, args: list):
         data = await self._call_api("GET", "/api/v1/health/")
@@ -1111,7 +1184,7 @@ class TelegramPolling:
                 await self._send_text(chat_id, "\u8303\u56f4\u8d85\u51fa 0-30\uff0c\u8bf7\u91cd\u65b0\u8f93\u5165")
                 return
             session["data"]["lingowhale_limit"] = n
-            await self._create_subscription(chat_id, session)
+            await self._ask_schedule(chat_id, session)
 
         elif step == "ask_schedule":
             choice = text.strip()

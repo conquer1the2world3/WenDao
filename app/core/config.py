@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
+from pydantic import Field, field_validator
 from typing import Optional
 import os
 
@@ -56,11 +56,19 @@ class Settings(BaseSettings):
     LINGOWHALE_TOKEN: str = ""
     LINGOWHALE_AUTH_TOKEN: str = ""
     LINGOWHALE_B_ID: str = ""
+    LINGOWHALE_GUEST_ID: str = ""
+    LINGOWHALE_TRACE_ID: str = ""
 
     # 代理配置（用于 aiohttp 外部 API 调用）
-    PROXY_URL: Optional[str] = Field(
-        default_factory=lambda: os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
-    )
+    PROXY_URL: Optional[str] = None
+
+    @field_validator("PROXY_URL")
+    @classmethod
+    def _empty_proxy_to_none(cls, v: Optional[str]) -> Optional[str]:
+        # .env 中 PROXY_URL= 或 http_proxy 环境变量空串 → None（aiohttp 要求 None 才不走代理）
+        if v is not None and v.strip() == "":
+            return None
+        return v
 
     # Telegram Bot 命令 → 本地 API 调用
     API_BASE_URL: str = "http://localhost:8000"

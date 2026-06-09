@@ -75,6 +75,7 @@ class NotificationService:
                 "subscription_id": notification_data.get("subscription_id", ""),
                 "subscription_name": sub_data.get("source", ""),
                 "source": sub_data.get("source", ""),
+                "type": sub_data.get("type") or notification_data.get("subscription_type", "news"),
                 "ai_style": notification_data.get("ai_style", "normal"),
                 "ai_summary": sub_data.get("ai_summary", ""),
                 "skip_ai": bool(sub_data.get("skip_ai", False)),
@@ -259,7 +260,8 @@ class NotificationService:
     async def _call_telegram_api(self, payload: dict, bot_token: str, sub_id: str = "") -> dict:
         try:
             url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-            async with aiohttp.ClientSession() as session:
+            conn = aiohttp.TCPConnector(force_close=True)
+            async with aiohttp.ClientSession(connector=conn) as session:
                 async with session.post(url, json=payload, timeout=15, proxy=settings.PROXY_URL) as resp:
                     result = await resp.json()
                     if result.get("ok"):
@@ -275,7 +277,8 @@ class NotificationService:
     async def _edit_message_keyboard(self, chat_id: str, bot_token: str, sub_id: str, message_id: int, reply_markup: dict) -> dict:
         try:
             url = f"https://api.telegram.org/bot{bot_token}/editMessageReplyMarkup"
-            async with aiohttp.ClientSession() as session:
+            conn = aiohttp.TCPConnector(force_close=True)
+            async with aiohttp.ClientSession(connector=conn) as session:
                 async with session.post(url, json={
                     "chat_id": chat_id,
                     "message_id": message_id,
@@ -295,6 +298,11 @@ class NotificationService:
         try:
             import httpx
 
+            is_lingowhale = bool(items) and any(
+                (it.get("theme_groups") or it.get("blocks") or it.get("daily_id"))
+                for it in items
+            )
+
             async with httpx.AsyncClient(proxies=None, timeout=15) as client:
                 acct_resp = await client.post(
                     "https://api.telegra.ph/createAccount",
@@ -307,55 +315,152 @@ class NotificationService:
                 token = acct["result"]["access_token"]
 
                 nodes = []
-                if ai_summary:
-                    nodes.append({"tag": "blockquote", "children": [ai_summary]})
-                    nodes.append({"tag": "hr"})
+                if is_lingowhale:
+                    merged_groups: list = []
+                    seen: dict = {}
+                    for entry in items:
+                        for grp in entry.get("theme_groups") or []:
+                            theme = grp.get("theme", "")
+                            if not theme:
+                                continue
+                            if theme not in seen:
+                                bucket = {"theme": theme, "entries": []}
+                                seen[theme] = bucket
+                                merged_groups.append(bucket)
+                            seen[theme]["entries"].extend(grp.get("entries") or [])
 
-                max_items = min(len(items), 50)
-                for i, item in enumerate(items[:max_items]):
-                    title = item.get("title", "")
-                    hot = item.get("hot", "")
-                    url = item.get("url", "")
-                    summary = item.get("summary", "")
-                    image = item.get("image", "")
-                    author = item.get("author", "")
-                    feed_title = item.get("feed_title", "")
-                    nodes.append({
-                        "tag": "h3",
-                        "children": [f"{i+1}. {title}"],
-                    })
-                    if is_folo:
-                        if author or feed_title:
-                            source_parts = [p for p in (author, feed_title) if p]
+                    if not merged_groups:
+                        for entry in items:
+                            daily_id = entry.get("daily_id", "")
+                            for block in entry.get("blocks") or []:
+                                theme = (block.get("theme") or "").strip()
+                                if not theme:
+                                    continue
+                                if theme not in seen:
+                                    bucket = {"theme": theme, "entries": []}
+                                    seen[theme] = bucket
+                                    merged_groups.append(bucket)
+                                for content in block.get("contents") or []:
+                                    for e in content.get("entry_list") or []:
+                                        title = (e.get("bold_content") or "").strip()
+                                        body = (e.get("content") or "").strip()
+                                        source_name = (e.get("name") or "").strip()
+                                        entry_id = (e.get("entry_id") or "").strip()
+                                        image = ""
+                                        surfaces = e.get("surface_url") or []
+                                        if isinstance(surfaces, list) and surfaces:
+                                            image = surfaces[0]
+                                        elif isinstance(surfaces, str):
+                                            image = surfaces
+                                        if title and body and title.rstrip("。.").rstrip() == body.split("。")[0]:
+                                            body = ""
+                                        if not title and not body:
+                                            continue
+                                        entry_url = ""
+                                        if daily_id and entry_id:
+                                            entry_url = f"https://lingowhale.com/reader/web/{entry_id}?return=%2Fdaily-report%3Fdaily_id%3D{daily_id}"
+                                        seen[theme]["entries"].append({
+                                            "title": title, "source": source_name,
+                                            "content": body, "image": image,
+                                            "entry_id": entry_id,
+                                            "url": entry_url,
+                                        })
+
+                    for entry in items:
+                        rec = entry.get("rec_reason") or ""
+                        if rec:
+                            nodes.append({"tag": "blockquote", "children": [f"\u5bfc\u8bed\uff1a{rec}"]})
+
+                    if merged_groups:
+                        nodes.append({"tag": "h3", "children": ["\u4e3b\u9898\u5206\u5e03"]})
+                        nodes.append({"tag": "hr"})
+                        for grp in merged_groups:
+                            nodes.append({"tag": "h3", "children": [f"\U0001f4ca {grp['theme']}"]})
+                            for e in grp["entries"]:
+                                title = e.get("title", "").strip()
+                                body = e.get("content", "").strip()
+                                src = e.get("source", "").strip()
+                                img = e.get("image", "")
+                                if title:
+                                    nodes.append({
+                                        "tag": "p",
+                                        "children": [{"tag": "b", "children": [title.rstrip("\u3002.\uff0c\uff0c")]}, "\u3002"],
+                                    })
+                                if body:
+                                    nodes.append({"tag": "p", "children": [body]})
+                                entry_url = e.get("url", "")
+                                if src:
+                                    nodes.append({
+                                        "tag": "p",
+                                        "children": [{"tag": "i", "children": [f"\u2014 \u6e90\uff1a{src}"]}],
+                                    })
+                                if entry_url:
+                                    nodes.append({
+                                        "tag": "p",
+                                        "children": [{"tag": "a", "attrs": {"href": entry_url}, "children": ["\u5728\u8bed\u9cb8\u4e2d\u67e5\u770b"]}],
+                                    })
+                                if img:
+                                    nodes.append({
+                                        "tag": "img",
+                                        "attrs": {"src": img},
+                                    })
+                                nodes.append({"tag": "hr"})
+
+                else:
+                    if ai_summary:
+                        nodes.append({"tag": "blockquote", "children": [ai_summary]})
+                        nodes.append({"tag": "hr"})
+
+                    max_items = min(len(items), 50)
+                    for i, item in enumerate(items[:max_items]):
+                        title = item.get("title", "")
+                        hot = item.get("hot", "")
+                        url = item.get("url", "")
+                        summary = item.get("summary", "")
+                        image = item.get("image", "")
+                        author = item.get("author", "")
+                        feed_title = item.get("feed_title", "")
+                        nodes.append({
+                            "tag": "h3",
+                            "children": [f"{i+1}. {title}"],
+                        })
+                        if is_folo:
+                            if author or feed_title:
+                                source_parts = [p for p in (author, feed_title) if p]
+                                nodes.append({
+                                    "tag": "p",
+                                    "children": [{"tag": "b", "children": ["\u6765\u6e90: "]}, " \u2014 ".join(source_parts)],
+                                })
+                        elif hot:
                             nodes.append({
                                 "tag": "p",
-                                "children": [{"tag": "b", "children": ["\u6765\u6e90: "]}, " \u2014 ".join(source_parts)],
+                                "children": [{"tag": "b", "children": ["\u70ed\u5ea6: "]}, hot],
                             })
-                    elif hot:
-                        nodes.append({
-                            "tag": "p",
-                            "children": [{"tag": "b", "children": ["\u70ed\u5ea6: "]}, hot],
-                        })
-                    if image:
-                        nodes.append({
-                            "tag": "img",
-                            "attrs": {"src": image},
-                        })
-                    if summary:
-                        nodes.append({"tag": "p", "children": [summary[:300]]})
-                    if url:
-                        nodes.append({
-                            "tag": "p",
-                            "children": [{"tag": "a", "attrs": {"href": url}, "children": ["\u67e5\u770b\u8be6\u60c5"]}],
-                        })
-                    nodes.append({"tag": "hr"})
+                        if image:
+                            nodes.append({
+                                "tag": "img",
+                                "attrs": {"src": image},
+                            })
+                        if summary:
+                            nodes.append({"tag": "p", "children": [summary[:300]]})
+                        if url:
+                            nodes.append({
+                                "tag": "p",
+                                "children": [{"tag": "a", "attrs": {"href": url}, "children": ["\u67e5\u770b\u8be6\u60c5"]}],
+                            })
+                        nodes.append({"tag": "hr"})
 
-                page_title_suffix = "条内容" if is_folo else "条热门"
+                if is_lingowhale:
+                    page_title = source
+                    page_title_suffix = ""
+                else:
+                    page_title_suffix = "条内容" if is_folo else "条热门"
+                    page_title = f"{source} - {len(items)}{page_title_suffix}"
                 page_resp = await client.post(
                     "https://api.telegra.ph/createPage",
                     json={
                         "access_token": token,
-                        "title": f"{source} - {len(items)}{page_title_suffix}",
+                        "title": page_title,
                         "author_name": "AI\u8ba2\u9605\u52a9\u624b",
                         "content": json.dumps(nodes, ensure_ascii=False),
                     },
