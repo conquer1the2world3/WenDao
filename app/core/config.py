@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     LINGOWHALE_GUEST_ID: str = ""
     LINGOWHALE_TRACE_ID: str = ""
 
+    # Whisper (faster-whisper) 音频转录配置
+    WHISPER_MODEL_SIZE: str = "large-v3"   # tiny/base/small/medium/large-v3
+    WHISPER_DEVICE: str = "cuda"           # cpu or cuda (RTX 5060 Ti 16GB)
+
     # 代理配置（用于 aiohttp 外部 API 调用）
     PROXY_URL: Optional[str] = None
 
