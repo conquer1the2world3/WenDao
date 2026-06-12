@@ -21,69 +21,41 @@ class TestAudioTranscriptionService:
     async def test_download_audio_too_large_via_content_length(self):
         svc = AudioTranscriptionService()
 
-        class FakeContent:
-            async def iter_chunked(self, size):
+        class FakeResp:
+            status_code = 200
+            headers = {"Content-Length": str(51 * 1024 * 1024)}
+
+            async def aiter_bytes(self, size):
                 yield b"x" * 100
 
-        class FakeResp:
-            status = 200
-            headers = {"Content-Length": str(51 * 1024 * 1024)}
-            content = FakeContent()
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(return_value=FakeResp())
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                pass
-
-        class FakeSession:
-            def get(self, *a, **kw):
-                return FakeResp()
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                pass
-
-        with patch("aiohttp.ClientSession", return_value=FakeSession()):
-            with patch("aiohttp.TCPConnector", return_value=MagicMock()):
-                with pytest.raises(ValueError, match="too large"):
-                    await svc.download_audio("http://test/audio.mp3")
+        with patch("httpx.AsyncClient", return_value=mock_client):
+            with pytest.raises(ValueError, match="too large"):
+                await svc.download_audio("http://test/audio.mp3")
 
     @pytest.mark.asyncio
     async def test_download_audio_too_large_via_streaming(self):
         svc = AudioTranscriptionService()
 
-        class FakeContent:
-            async def iter_chunked(self, size):
+        class FakeResp:
+            status_code = 200
+            headers = {}
+
+            async def aiter_bytes(self, size):
                 yield b"x" * (51 * 1024 * 1024)
 
-        class FakeResp:
-            status = 200
-            headers = {}
-            content = FakeContent()
+        mock_client = MagicMock()
+        mock_client.get = AsyncMock(return_value=FakeResp())
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                pass
-
-        class FakeSession:
-            def get(self, *a, **kw):
-                return FakeResp()
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *a):
-                pass
-
-        with patch("aiohttp.ClientSession", return_value=FakeSession()):
-            with patch("aiohttp.TCPConnector", return_value=MagicMock()):
-                with pytest.raises(ValueError, match="too large"):
-                    await svc.download_audio("http://test/audio.mp3")
+        with patch("httpx.AsyncClient", return_value=mock_client):
+            with pytest.raises(ValueError, match="too large"):
+                await svc.download_audio("http://test/audio.mp3")
 
     @pytest.mark.asyncio
     async def test_transcribe_with_mock_model(self):
