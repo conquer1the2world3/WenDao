@@ -238,6 +238,7 @@ python3 -m pytest tests/ -v
 | `LINGOWHALE_AUTH_TOKEN` | — | 浏览器请求头 `auth-token`（必需，约 30 天有效；留空默认与 `LINGOWHALE_TOKEN` 相同） |
 | `LINGOWHALE_B_ID` | — | 浏览器请求头 `b-id`（必需，**必须稳定不变**，否则 10010） |
 | `LINGOWHALE_USER_ID` | — | `user_id`（access-token JWT 的 `Uid` 字段；留空自动从 JWT 解析） |
+| `LINGOWHALE_USE_AI` | true | 语鲸日报是否启用 AI 摘要（设为 `false` 可跳过 AI 生成，直接发送原始内容） |
 | `OPENAI_API_KEY` | — | Ollama/OpenAI API 密钥 |
 | `OPENAI_BASE_URL` | http://localhost:11434/v1/ | Ollama 端点 |
 | `OPENAI_MODEL` | deepseek-r1:14b | 模型名称 |
@@ -435,7 +436,7 @@ Bot 还提供一组命令（与推送消息共用一个 `telegram_polling` 长�
 |------|------|
 | `/subscribe` | 启动交互式创建订阅（一步步引导） |
 | `/list` | 列出当前所有订阅（含类型、风格、状态） |
-| `/status` | 显示系统状态（队列、健康） |
+| `/status` | 显示系统状态：队列健康 + Cron 定时表达式 + 错误状态（仅 failed/retrying/cancelled 时显示） |
 | `/help` | 命令帮助 |
 
 #### `/subscribe` 流程
@@ -460,7 +461,7 @@ Bot 还提供一组命令（与推送消息共用一个 `telegram_polling` 长�
 4. 请选择通知方式: 1
    1 = telegram
    2 = webhook
-5. (仅 lingowhale) 请选择每次期数: 3
+5. (仅 lingowhale) 请输入每次推送期数（0-30）: 3
    0  = 全部历史日报
    1+ = 最近 N 期
    → 创建成功
