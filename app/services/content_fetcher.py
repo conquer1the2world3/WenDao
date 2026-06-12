@@ -142,6 +142,9 @@ class ContentFetcher:
                     data = raw.get("data", [])
                     items = []
                     for entry in data:
+                        # FOLO API 的 unreadOnly 参数不可靠，客户端按 entry.read 过滤
+                        if entry.get("read") is True:
+                            continue
                         entry_data = entry.get("entries", {})
                         feed_data = entry.get("feeds", {})
                         title = entry_data.get("title", "")
@@ -198,7 +201,7 @@ class ContentFetcher:
                     return {
                         "success": True,
                         "items": items[:limit],
-                        "count": len(items[:limit]),
+                        "count": len(items),
                         "source": "folo_timeline",
                         "folo_view": folo_view,
                         "next_cursor": next_cursor,
