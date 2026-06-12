@@ -37,9 +37,11 @@ curl -s http://localhost:8000/api/v1/health/
 kill $(ss -tlnp | grep ':8000 ' | grep -oP 'pid=\K[0-9]+') 2>/dev/null
 sleep 1
 nohup python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --log-level warning > /tmp/uvicorn.log 2>&1 &
-sleep 3
+sleep 65
 curl -s http://localhost:8000/api/v1/health/
 ```
+
+> **注意**：如果使用 qwen3-embedding:8b（4096 维），首次启动或 embedding 维度变化时 RAG 索引重建需要 ~40-60 秒。sleep 3 不够，需要等待重建完成。后续启动如果 Redis 缓存了同维度 embedding 则瞬时完成。
 
 ## Diagnostics: Proxy / Network Issues (2026-06-08)
 

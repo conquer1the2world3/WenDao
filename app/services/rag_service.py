@@ -67,7 +67,7 @@ class RAGService:
             text = self._prepare_text(record)
             if not text.strip():
                 return False
-            embedding = await self._get_embedding(text)
+            embedding = await self._get_embedding(text, task="document")
             if not embedding:
                 return False
             self.embeddings[hid] = embedding
@@ -96,6 +96,13 @@ class RAGService:
             raw_meta = await redis_client.redis.hgetall("rag:metadata")
             if not raw_embs:
                 logger.info("Redis中无缓存的embeddings，从历史记录重建索引")
+                await self.initialize()
+                return
+            sample_emb = json.loads(next(iter(raw_embs.values())))
+            qwen3_dim = 4096
+            if len(sample_emb) != qwen3_dim:
+                logger.info(f"旧embedding维度({len(sample_emb)})与当前模型({qwen3_dim})不匹配，重建索引")
+                await redis_client.redis.delete("rag:embeddings", "rag:metadata")
                 await self.initialize()
                 return
             for hid, emb_json in raw_embs.items():
@@ -213,8 +220,11 @@ class RAGService:
 
         return "\n".join(parts)
 
-    async def _get_embedding(self, text: str) -> Optional[List[float]]:
-        """调用Ollama /api/embeddings 生成向量（使用专用嵌入模型）"""
+    async def _get_embedding(self, text: str, task: str = "query") -> Optional[List[float]]:
+        """调用Ollama /api/embeddings 生成向量
+
+        task: "query" → search_query 前缀, "document" → search_document 前缀
+        """
         try:
             base = settings.OPENAI_BASE_URL.rstrip("/")
             if base.endswith("/v1"):
@@ -222,10 +232,11 @@ class RAGService:
             elif base.endswith("/v1/"):
                 base = base[:-4]
             url = f"{base}/api/embeddings"
-            embed_model = "nomic-embed-text"
-            payload = {"model": embed_model, "prompt": text}
+            embed_model = "qwen3-embedding:8b"
+            prefix = "search_query: " if task == "query" else "search_document: "
+            payload = {"model": embed_model, "prompt": f"{prefix}{text}"}
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload, timeout=30) as resp:
+                async with session.post(url, json=payload, timeout=60) as resp:
                     if resp.status != 200:
                         logger.warning(f"Embedding API返回 {resp.status}")
                         return None
