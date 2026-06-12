@@ -12,10 +12,17 @@
 - **重试机制**：失败自动重试（可配置最大重试次数），重试超限后标记失败
 
 ### 内容处理
-- **数据源**：内置知乎热榜内容抓取
+- **数据源**：知乎热榜 + Folo RSS 时间线 + Folo 音频播客 + 语鲸每日日报
 - **AI 摘要生成**：集成 Ollama（OpenAI 兼容 API），支持 8 种风格预设：
   - 中文：极简 / 标准 / 详细 / 幽默
   - 英文：Concise / Normal / Detailed / Humorous
+- **音频转录与翻译**（Folo audios 视图）：
+  - 自动检测 Folo 条目中的音频附件链接
+  - **faster-whisper** 本地 GPU 转录（large-v3 模型，RTX 5060 Ti 16GB 约 30-60s 处理 30 分钟音频）
+  - Ollama 生成**中文摘要** + **双语重点词汇表**
+  - 专属 Telegraph 页面格式（中文摘要 + 重点词汇 + 节目信息）
+  - Telegram 消息 🎧 格式推送
+  - 转录结果 Redis 缓存（7 天 TTL），避免重复转录
 - **自定义风格**：支持自定义 prompt 模板和 temperature
 - **语言自适应**：自动检测内容语言（中文/英文），选择对应风格模板
 - **Fallback 机制**：AI 调用失败时自动降级为模板回退
@@ -28,6 +35,7 @@
   - 🖼 查看图片：`sendMediaGroup` 回复到原消息线程，不生成独立窗口
 - **风格循环**：normal → humorous → detailed → concise → normal
 - **Telegraph 长文**：自动为每次推送创建 Telegraph 页面（含完整内容、图片、链接）
+- **音频摘要消息**：🎧 格式推送音频转录内容，含中文摘要和翻译详情链接
 - **轮询服务**：独立长轮询监听 callback_query，与应用同一进程运行
 
 ### RAG 检索增强生成
@@ -71,8 +79,10 @@
 | 队列 | Redis 7 (Alpine) |
 | 推送 | Telegram Bot API (InlineKeyboard, sendMediaGroup, editMessageText) |
 | 调度 | APScheduler (AsyncIOScheduler) |
+| 音频转录 | faster-whisper (GPU/CUDA, large-v3 模型) |
 | Embedding | nomic-embed-text (纯 Python 余弦相似度) |
 | 长文 | Telegraph API |
+| HTTP | httpx + aiohttp |
 | 容器 | Docker + Docker Compose |
 | 监控 | Grafana (可选) |
 
@@ -112,6 +122,26 @@ docker-compose up -d
 pip install -r requirements.txt
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
+
+### GPU 加速（音频转录可选）
+
+如需使用 Folo 音频转录功能，需要 NVIDIA GPU 和 CUDA：
+
+```bash
+# 安装 PyTorch (CUDA 12.8，支持 Blackwell/RTX 50 系列)
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
+
+# 安装 faster-whisper
+pip install faster-whisper
+
+# 安装 ffmpeg（音频处理）
+sudo apt install ffmpeg
+
+# 验证 GPU 可用
+python3 -c "import torch; print('CUDA:', torch.cuda.is_available(), 'GPU:', torch.cuda.get_device_name(0))"
+```
+
+首次转录会自动下载 large-v3 模型（~2.9GB）。音频转录在 RTX 5060 Ti 16GB 上处理 30 分钟播客约 30-60 秒。
 
 ### 测试
 
@@ -175,11 +205,20 @@ python3 -m pytest tests/ -v
 
 ```
 触发订阅 → Redis subscription_queue
-  → APScheduler 定时扫描 → 抓取知乎热榜
+  → APScheduler 定时扫描 → 抓取内容（知乎/Folo/语鲸）
   → AI 生成摘要（指定风格）→ 创建 Telegraph 长文
   → Redis notification_queue
   → 推送到 Telegram（文字+键盘按钮）
   → 存储历史记录 + 更新 RAG 索引
+
+音频订阅（Folo audios）额外流程：
+  抓取 Folo 条目 → 提取 audio_url
+  → 下载音频（httpx, 50MB 上限）
+  → faster-whisper GPU 转录（large-v3）
+  → Redis 缓存转录结果（7 天）
+  → Ollama 中文摘要 + 双语词汇
+  → 音频专属 Telegraph（中文摘要 + 重点词汇 + 节目信息）
+  → Telegram 🎧 格式推送
 ```
 
 ## 配置说明
@@ -211,6 +250,8 @@ python3 -m pytest tests/ -v
 | `MAX_RETRY_COUNT` | 3 | 最大重试 |
 | `TELEGRAM_BOT_TOKEN` | — | Telegram Bot Token |
 | `TELEGRAM_CHAT_ID` | — | 目标聊天 ID |
+| `WHISPER_MODEL_SIZE` | large-v3 | faster-whisper 模型大小（tiny/base/small/medium/large-v3） |
+| `WHISPER_DEVICE` | cuda | 转录推理设备（cuda 或 cpu） |
 | `WEBHOOK_TIMEOUT` | 10 | Webhook 超时（秒） |
 | `API_KEY_HEADER` | X-API-Key | API Key 头部 |
 | `API_KEYS` | [] | 密钥白名单 |
@@ -239,13 +280,15 @@ ai-subscription-assistant/
 │   │   ├── history.py          # 历史记录模型
 │   │   └── rag.py              # RAG 查询模型
 │   ├── services/
+│   │   ├── audio_transcription.py    # faster-whisper 音频转录（GPU）
 │   │   ├── subscription_service.py  # 订阅处理 + 内容抓取
 │   │   ├── notification_service.py  # 通知发送 (Telegram/Webhook)
-│   │   ├── ai_service.py            # AI 生成 + 8 风格预设
+│   │   ├── ai_service.py            # AI 生成 + 8 风格预设 + 音频翻译 prompt
 │   │   ├── telegram_polling.py      # Telegram 交互轮询
 │   │   └── rag_service.py           # RAG 向量检索
 │   └── main.py                 # 应用入口 + lifespan
 ├── tests/
+│   ├── test_audio_transcription.py # 音频转录 + 翻译 + Telegraph 格式测试
 │   ├── test_subscriptions.py   # 订阅 CRUD + Webhook + 健康检查测试
 │   └── test_display.py         # 推送显示 + 按钮交互测试
 ├── docker-compose.yml          # 完整部署编排
@@ -290,6 +333,28 @@ curl -X POST "http://localhost:8000/api/v1/subscriptions/" \
 ```
 
 需要在 `.env` 中配置 `FOLO_TOKEN`，或通过 `config.folo_token` 在订阅创建时传入。
+
+### 创建 Folo 音频转录订阅
+
+订阅 Folo 中的音频播客条目，自动下载音频 → GPU 转录 → 中文摘要 + 双语词汇 → Telegraph + Telegram：
+
+```bash
+curl -X POST "http://localhost:8000/api/v1/subscriptions/" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: your_api_key_here" \
+  -d '{
+    "name": "我的播客转录",
+    "type": "folo",
+    "config": {
+      "folo_view": "audios",
+      "folo_limit": 5
+    },
+    "notification_method": "telegram",
+    "ai_style": "normal"
+  }'
+```
+
+**订阅处理流程**：Folo 音频条目 → 提取 `audio_url` → 下载（httpx，50MB 上限，User-Agent 模拟浏览器）→ faster-whisper GPU 转录（large-v3，float16）→ Redis 缓存（7 天 TTL）→ Ollama 翻译（中文摘要 + 10-15 个重点词汇）→ 音频专属 Telegraph 页面（中文摘要 + 重点词汇 / Key Vocabulary + 节目信息）→ Telegram 🎧 消息。
 
 ### 创建语鲸订阅
 
@@ -438,10 +503,11 @@ curl -X POST "http://localhost:8000/api/v1/rag/query" \
 ## 已知限制
 
 - `app.worker` 模块已声明但未实现（docker-compose 声明的 worker 服务不可用）
-- 仅内置知乎热榜数据源
 - 通知方式仅 Telegram 和 Webhook 已实现（Email/SMS/WebSocket 为接口预留）
 - 无 CI/CD 配置
 - 无 `pyproject.toml` / `setup.cfg` / `Makefile`
+- faster-whisper 转录依赖 GPU（Blackwell/Ampere/Ada 架构），CPU 也可用但速度较慢
+- 音频转录功能需要本地部署 faster-whisper，不适用于 Docker 轻量部署（需 NVIDIA Container Toolkit）
 
 ## 订阅类型
 
@@ -453,7 +519,7 @@ curl -X POST "http://localhost:8000/api/v1/rag/query" \
 | `reminder` | 提醒订阅 | 接口预留 |
 | `monitoring` | 监控订阅 | 接口预留 |
 | `custom` | 自定义订阅 | 接口预留 |
-| `folo` | Folo RSS 时间线订阅 | 已实现 |
+| `folo` | Folo RSS 时间线订阅（支持文章/社交/通知/音频播客视图） | 已实现 |
 | `lingowhale` | 语鲸 (lingowhale.com) 每日专属日报 | 已实现 |
 
 ## 开发指南
