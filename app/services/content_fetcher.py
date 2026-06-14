@@ -5,6 +5,13 @@ from typing import Dict, Any, Optional
 
 from app.core.config import settings
 
+import aiohttp
+
+def _create_session(**kwargs) -> "aiohttp.ClientSession":
+    connector = aiohttp.TCPConnector(force_close=True)
+    return aiohttp.ClientSession(connector=connector, **kwargs)
+
+
 logger = logging.getLogger(__name__)
 
 # FeedViewType 枚举: @folo-services/constants (RSSNext/Folo)
@@ -60,7 +67,7 @@ class ContentFetcher:
                 "Accept": "application/json, text/plain, */*",
                 "Referer": "https://www.zhihu.com/hot",
             }
-            async with aiohttp.ClientSession() as session:
+            async with _create_session() as session:
                 async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                     if resp.status != 200:
                         text = await resp.text()
@@ -181,7 +188,7 @@ class ContentFetcher:
         if cursor is not None:
             payload["pageParam"] = cursor
 
-        async with aiohttp.ClientSession() as session:
+        async with _create_session() as session:
             async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
                 if resp.status != 200:
                     text = await resp.text()
@@ -274,7 +281,7 @@ async def mark_folo_read(entry_ids: list, token: Optional[str] = None) -> bool:
             "Cookie": f"__Secure-better-auth.session_token={folo_token}; better-auth.session_token={folo_token}",
             "Content-Type": "application/json",
         }
-        async with aiohttp.ClientSession() as session:
+        async with _create_session() as session:
             async with session.post(url, json={"entryIds": entry_ids}, headers=headers,
                                     timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status == 200:
@@ -310,7 +317,7 @@ async def mark_folo_unread(entry_ids: list, token: Optional[str] = None) -> int:
 
     async def _mark_one(entry_id: str) -> bool:
         try:
-            async with aiohttp.ClientSession() as session:
+            async with _create_session() as session:
                 async with session.request(
                     "DELETE", url,
                     json={"entryId": entry_id},
@@ -551,7 +558,7 @@ async def fetch_lingowhale_daily(user_id: Optional[str] = None,
         if cursor is not None:
             payload["cursor"] = cursor
 
-        async with aiohttp.ClientSession() as session:
+        async with _create_session() as session:
             async with session.post(url, json=payload, headers=headers,
                                     timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 text = await resp.text()
@@ -836,7 +843,7 @@ async def fetch_lingowhale_daily_detail(daily_id: str) -> Dict[str, Any]:
         url = f"{settings.LINGOWHALE_API_URL.rstrip('/')}/lingowhale_daily/get"
         headers = _build_lingowhale_auth_headers()
 
-        async with aiohttp.ClientSession() as session:
+        async with _create_session() as session:
             async with session.post(url, json={"daily_id": daily_id}, headers=headers,
                                     timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 text = await resp.text()
