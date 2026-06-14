@@ -101,8 +101,13 @@ class ContentFetcher:
 
     async def fetch_folo_timeline(self, token: Optional[str] = None, limit: int = 20,
                                    view: Any = None, unread_only: Optional[bool] = None,
-                                   cursor: Optional[str] = None) -> Dict[str, Any]:
-        """抓取 Folo 时间线"""
+                                   cursor: Optional[str] = None,
+                                   required_unread: Optional[int] = None) -> Dict[str, Any]:
+        """抓取 Folo 时间线
+
+        Args:
+            required_unread: 需要收集的未读条目数量。提供时循环获取直到收集够或无更多数据。
+        """
         folo_token = token or settings.FOLO_TOKEN
         if not folo_token:
             return {"success": False, "error": "Folo token 未配置", "items": [], "count": 0}
@@ -121,94 +126,139 @@ class ContentFetcher:
                 ),
             }
             folo_view = normalize_folo_view(view)
-            payload = {"view": folo_view, "limit": limit}
-            if unread_only is not None:
-                payload["unreadOnly"] = unread_only
-            if cursor is not None:
-                payload["pageParam"] = cursor
 
-            async with aiohttp.ClientSession() as session:
-                async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
-                    if resp.status != 200:
-                        text = await resp.text()
-                        logger.error(f"Folo API 返回非200状态: {resp.status}, {text[:200]}")
-                        return {"success": False, "error": f"HTTP {resp.status}"}
+            if required_unread is None:
+                return await self._fetch_folo_timeline_single(
+                    url=url, headers=headers, folo_view=folo_view,
+                    limit=limit, unread_only=unread_only, cursor=cursor,
+                )
 
-                    raw = await resp.json()
-                    if raw.get("code") != 0:
-                        logger.error(f"Folo API 返回错误: {raw}")
-                        return {"success": False, "error": raw.get("message", "API错误")}
+            all_items = []
+            current_cursor = cursor
+            last_next_cursor = None
+            max_retries = 3
 
-                    data = raw.get("data", [])
-                    items = []
-                    for entry in data:
-                        # FOLO API 的 unreadOnly 参数不可靠，客户端按 entry.read 过滤
-                        if entry.get("read") is True:
-                            continue
-                        entry_data = entry.get("entries", {})
-                        feed_data = entry.get("feeds", {})
-                        title = entry_data.get("title", "")
-                        if not title:
-                            continue
-                        url = entry_data.get("url", "")
-                        summary = entry_data.get("description", "") or entry_data.get("summary") or ""
-                        author = entry_data.get("author", "") or feed_data.get("title", "")
-                        feed_title = feed_data.get("title", "")
-                        image = ""
-                        media = entry_data.get("media", [])
-                        if media:
-                            image = media[0].get("url", "")
-                        entry_id = entry_data.get("id", "")
-                        audio_url = ""
-                        for att in (entry_data.get("attachments") or []):
-                            mime = (att.get("mime_type") or att.get("mimeType") or "").lower()
-                            att_url = att.get("url") or att.get("href") or ""
-                            if "audio" in mime or any(
-                                att_url.lower().endswith(ext)
-                                for ext in (".mp3", ".m4a", ".aac", ".ogg", ".wav")
-                            ):
-                                audio_url = att_url
-                                break
-                        if not audio_url:
-                            for enc in (entry_data.get("enclosures") or []):
-                                mime = (enc.get("mime_type") or enc.get("type") or "").lower()
-                                enc_url = enc.get("url") or enc.get("href") or ""
-                                if "audio" in mime or any(
-                                    enc_url.lower().endswith(ext)
-                                    for ext in (".mp3", ".m4a", ".aac", ".ogg", ".wav")
-                                ):
-                                    audio_url = enc_url
-                                    break
-                        items.append({
-                            "entry_id": entry_id,
-                            "title": title,
-                            "url": url,
-                            "author": author,
-                            "feed_title": feed_title,
-                            "summary": summary[:500],
-                            "image": image,
-                            "audio_url": audio_url,
-                            "published_at": entry_data.get("publishedAt", ""),
-                        })
+            for _ in range(max_retries):
+                result = await self._fetch_folo_timeline_single(
+                    url=url, headers=headers, folo_view=folo_view,
+                    limit=limit, unread_only=unread_only, cursor=current_cursor,
+                )
+                if not result.get("success"):
+                    return result
 
-                    # 计算 next_cursor：如果返回数据量等于 limit，说明可能还有下一页
-                    next_cursor = None
-                    if data and len(data) == limit:
-                        last_published = data[-1].get("entries", {}).get("publishedAt", "")
-                        if last_published:
-                            next_cursor = last_published
+                items = result.get("items", [])
+                all_items.extend(items)
+                last_next_cursor = result.get("next_cursor")
 
-                    return {
-                        "success": True,
-                        "items": items[:limit],
-                        "count": len(items),
-                        "source": "folo_timeline",
-                        "folo_view": folo_view,
-                        "next_cursor": next_cursor,
-                    }
+                if len(all_items) >= required_unread:
+                    break
+                if not last_next_cursor:
+                    break
+                current_cursor = last_next_cursor
+
+            final_items = all_items[:required_unread]
+
+            return {
+                "success": True,
+                "items": final_items,
+                "count": len(final_items),
+                "source": "folo_timeline",
+                "folo_view": folo_view,
+                "next_cursor": last_next_cursor,
+            }
         except Exception as e:
             logger.error(f"抓取 Folo 时间线失败: {e}")
             return {"success": False, "error": str(e), "items": [], "count": 0}
+
+    async def _fetch_folo_timeline_single(self, url: str, headers: dict, folo_view: int,
+                                           limit: int, unread_only: Optional[bool],
+                                           cursor: Optional[str]) -> Dict[str, Any]:
+        """单次 Folo API 请求（内部方法）"""
+        import aiohttp
+        payload = {"view": folo_view, "limit": limit}
+        if unread_only is not None:
+            payload["unreadOnly"] = unread_only
+        if cursor is not None:
+            payload["pageParam"] = cursor
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                if resp.status != 200:
+                    text = await resp.text()
+                    logger.error(f"Folo API 返回非200状态: {resp.status}, {text[:200]}")
+                    return {"success": False, "error": f"HTTP {resp.status}"}
+
+                raw = await resp.json()
+                if raw.get("code") != 0:
+                    logger.error(f"Folo API 返回错误: {raw}")
+                    return {"success": False, "error": raw.get("message", "API错误")}
+
+                data = raw.get("data", [])
+                items = []
+                for entry in data:
+                    # FOLO API 的 unreadOnly 参数不可靠，客户端按 entry.read 过滤
+                    if entry.get("read") is True:
+                        continue
+                    entry_data = entry.get("entries", {})
+                    feed_data = entry.get("feeds", {})
+                    title = entry_data.get("title", "")
+                    if not title:
+                        continue
+                    entry_url = entry_data.get("url", "")
+                    summary = entry_data.get("description", "") or entry_data.get("summary") or ""
+                    author = entry_data.get("author", "") or feed_data.get("title", "")
+                    feed_title = feed_data.get("title", "")
+                    image = ""
+                    media = entry_data.get("media", [])
+                    if media:
+                        image = media[0].get("url", "")
+                    entry_id = entry_data.get("id", "")
+                    audio_url = ""
+                    for att in (entry_data.get("attachments") or []):
+                        mime = (att.get("mime_type") or att.get("mimeType") or "").lower()
+                        att_url = att.get("url") or att.get("href") or ""
+                        if "audio" in mime or any(
+                            att_url.lower().endswith(ext)
+                            for ext in (".mp3", ".m4a", ".aac", ".ogg", ".wav")
+                        ):
+                            audio_url = att_url
+                            break
+                    if not audio_url:
+                        for enc in (entry_data.get("enclosures") or []):
+                            mime = (enc.get("mime_type") or enc.get("type") or "").lower()
+                            enc_url = enc.get("url") or enc.get("href") or ""
+                            if "audio" in mime or any(
+                                enc_url.lower().endswith(ext)
+                                for ext in (".mp3", ".m4a", ".aac", ".ogg", ".wav")
+                            ):
+                                audio_url = enc_url
+                                break
+                    items.append({
+                        "entry_id": entry_id,
+                        "title": title,
+                        "url": entry_url,
+                        "author": author,
+                        "feed_title": feed_title,
+                        "summary": summary[:500],
+                        "image": image,
+                        "audio_url": audio_url,
+                        "published_at": entry_data.get("publishedAt", ""),
+                    })
+
+                next_cursor = None
+                if data and len(data) == limit:
+                    last_published = data[-1].get("entries", {}).get("publishedAt", "")
+                    if last_published:
+                        next_cursor = last_published
+
+                return {
+                    "success": True,
+                    "items": items[:limit],
+                    "count": len(items),
+                    "source": "folo_timeline",
+                    "folo_view": folo_view,
+                    "next_cursor": next_cursor,
+                }
 
 
 async def mark_folo_read(entry_ids: list, token: Optional[str] = None) -> bool:

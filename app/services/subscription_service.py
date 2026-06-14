@@ -170,19 +170,29 @@ class SubscriptionService:
         folo_view_raw = config.get("folo_view")
         folo_view = normalize_folo_view(folo_view_raw)
         view_category = self.FOLO_VIEW_CATEGORY.get(folo_view, "default")
-        cursor = config.get("cursor")  # 来自分页的 cursor，可选
+        cursor = config.get("cursor")
 
-        if view_category == "article":
-            limit = 5
-        elif view_category == "audio":
-            limit = 1
+        folo_limit = config.get("folo_limit")
+        if folo_limit is not None:
+            try:
+                limit = int(folo_limit)
+            except (ValueError, TypeError):
+                limit = None
         else:
-            limit = 50
+            limit = None
+
+        if limit is None:
+            if view_category == "article":
+                limit = 5
+            elif view_category == "audio":
+                limit = 1
+            else:
+                limit = 50
         unread_only = True
 
         result = await self.content_fetcher.fetch_folo_timeline(
             token=token, limit=limit, view=folo_view, unread_only=unread_only,
-            cursor=cursor,
+            cursor=cursor, required_unread=limit,
         )
         if result.get("success"):
             items = result.get("items", [])

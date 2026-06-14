@@ -534,16 +534,27 @@ class TelegramPolling:
             folo_token = state.get("folo_token") or settings.FOLO_TOKEN
             folo_view = state.get("view", 0)
             view_category = SubscriptionService.FOLO_VIEW_CATEGORY.get(folo_view, "default")
-            if view_category == "article":
-                limit = 5
-            elif view_category == "audio":
-                limit = 1
+
+            folo_limit = state.get("folo_limit")
+            if folo_limit is not None:
+                try:
+                    limit = int(folo_limit)
+                except (ValueError, TypeError):
+                    limit = None
             else:
-                limit = 50
+                limit = None
+
+            if limit is None:
+                if view_category == "article":
+                    limit = 5
+                elif view_category == "audio":
+                    limit = 1
+                else:
+                    limit = 50
 
             result = await self.content_fetcher.fetch_folo_timeline(
                 token=folo_token, limit=limit, view=folo_view,
-                unread_only=True, cursor=next_cursor,
+                unread_only=True, cursor=next_cursor, required_unread=limit,
             )
             if not result.get("success"):
                 err_msg = result.get("error", "\u672a\u77e5\u9519\u8bef")
@@ -1161,6 +1172,30 @@ class TelegramPolling:
                 await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1aall / articles / social / pictures / videos / audios / notifications")
                 return
             session["data"]["folo_view"] = v
+            session["step"] = "ask_folo_limit"
+            view_defaults = {"articles": 5, "audios": 1}
+            default_n = view_defaults.get(v, 20)
+            await self._send_text(chat_id,
+                "<b>\u521b\u5efa Folo \u8ba2\u9605</b>\n\n"
+                "\u6bcf\u6b21\u63a8\u9001\u8981\u5305\u542b\u591a\u5c11\u6761\u5185\u5bb9\uff1f\n"
+                f"{default_n} \u2014 {default_n} \u6761\uff08\u9ed8\u8ba4\uff09\n"
+                "10 \u2014 10 \u6761\n"
+                "20 \u2014 20 \u6761\n"
+                "\u8df3\u8fc7 \u2014 \u4f7f\u7528\u9ed8\u8ba4\u503c\n\n"
+                "\u56de\u590d\u6570\u5b57 1-50\uff0c\u6216\u56de\u590d \u8df3\u8fc7")
+
+        elif step == "ask_folo_limit":
+            raw = text.strip()
+            if raw.lower() not in ("\u8df3\u8fc7", "skip", "\u9ed8\u8ba4"):
+                try:
+                    n = int(raw)
+                except ValueError:
+                    await self._send_text(chat_id, "\u65e0\u6548\u6570\u5b57\uff0c\u8bf7\u56de\u590d 1-50 \u4e4b\u95f4\u7684\u6574\u6570\uff0c\u6216\u56de\u590d \u8df3\u8fc7")
+                    return
+                if n < 1 or n > 50:
+                    await self._send_text(chat_id, "\u8303\u56f4\u8d85\u51fa 1-50\uff0c\u8bf7\u91cd\u65b8\u8f93\u5165")
+                    return
+                session["data"]["folo_limit"] = n
             session["step"] = "ask_folo_token"
             await self._send_text(chat_id,
                 "<b>\u521b\u5efa Folo \u8ba2\u9605</b>\n\n"
@@ -1246,6 +1281,8 @@ class TelegramPolling:
             body["config"]["folo_view"] = session["data"]["folo_view"]
         if session["data"].get("folo_token"):
             body["config"]["folo_token"] = session["data"]["folo_token"]
+        if session["data"].get("folo_limit") is not None:
+            body["config"]["folo_limit"] = session["data"]["folo_limit"]
         del self._subscribe_sessions[chat_id]
         data = await self._call_api("POST", "/api/v1/subscriptions/", body)
         if "detail" in data:

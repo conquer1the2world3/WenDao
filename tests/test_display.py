@@ -1126,6 +1126,10 @@ class TestFoloSubscribeConversation:
 
             await polling._handle_subscribe_conversation(123, "articles")
             assert polling._subscribe_sessions[123]["data"]["folo_view"] == "articles"
+            assert polling._subscribe_sessions[123]["step"] == "ask_folo_limit"
+
+            await polling._handle_subscribe_conversation(123, "5")
+            assert polling._subscribe_sessions[123]["data"]["folo_limit"] == 5
             assert polling._subscribe_sessions[123]["step"] == "ask_folo_token"
 
             await polling._handle_subscribe_conversation(123, "my-secret-token")
@@ -1141,6 +1145,7 @@ class TestFoloSubscribeConversation:
             assert body["type"] == "folo"
             assert body["config"]["folo_view"] == "articles"
             assert body["config"]["folo_token"] == "my-secret-token"
+            assert body["config"]["folo_limit"] == 5
 
     @pytest.mark.asyncio
     async def test_folo_flow_skip_token(self):
@@ -1182,7 +1187,7 @@ class TestFoloSubscribeConversation:
         with patch.object(polling, "_send_text", new_callable=AsyncMock):
             await polling._handle_subscribe_conversation(789, "3")
             assert polling._subscribe_sessions[789]["data"]["folo_view"] == "social"
-            assert polling._subscribe_sessions[789]["step"] == "ask_folo_token"
+            assert polling._subscribe_sessions[789]["step"] == "ask_folo_limit"
 
     @pytest.mark.asyncio
     async def test_folo_view_invalid_stays(self):
