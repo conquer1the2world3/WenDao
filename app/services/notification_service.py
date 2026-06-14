@@ -69,6 +69,50 @@ def _build_folo_message_text(source: str, total: int, ai_summary: str, telegraph
     return text
 
 
+def _build_failure_message_text(
+    source: str,
+    sub_type: str,
+    failure_reason: str,
+    error_detail: str,
+    retry_count: int,
+    timestamp: str = None
+) -> str:
+    """构建失败通知消息文本"""
+    from datetime import datetime
+    
+    if timestamp is None:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    
+    reason_map = {
+        "max_retries_exceeded": "达到最大重试次数",
+        "exception": "处理异常",
+        "cancelled": "处理被取消",
+        "stale_processing": "处理超时(卡住恢复)",
+    }
+    reason_text = reason_map.get(failure_reason, failure_reason)
+    
+    header = "🔴 <b>订阅处理失败</b>"
+    lines = [
+        header,
+        f"\n📌 <b>订阅</b>: {source}",
+        f"\n📂 <b>类型</b>: {sub_type}",
+        f"\n❌ <b>失败原因</b>: {reason_map.get(failure_reason, failure_reason)}",
+        f"\n🔢 <b>重试次数</b>: {retry_count}",
+        f"\n🕐 <b>时间</b>: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+    ]
+    
+    if error_detail:
+        error_short = error_detail[:200] + ("..." if len(error_detail) > 200 else "")
+        lines.append(f"\n📝 <b>错误详情</b>: <code>{error_short}</code>")
+    
+    lines.append(f"\n⚠️ 请检查订阅配置或稍后重试")
+    
+    text = "\n".join(lines)
+    if len(text) > 4096:
+        text = text[:4093] + "..."
+    return text
+
+
 class NotificationService:
     async def send_notification(self, notification_data: Dict[str, Any]) -> Dict[str, Any]:
         try:

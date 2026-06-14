@@ -8,7 +8,7 @@ from typing import List, Dict, Any
 from app.core.config import settings
 from app.core.redis_client import redis_client
 from app.services.subscription_service import SubscriptionService
-from app.services.notification_service import NotificationService
+from app.services.notification_service import NotificationService, _build_failure_message_text
 from app.services.ai_service import AIService
 
 logger = logging.getLogger(__name__)
@@ -126,6 +126,31 @@ class Scheduler:
                     sub_id, "failed",
                     {"error": "处理超时", "reason": "stale_processing"}
                 )
+                # 入队失败通知
+                sub_data = await redis_client.get_subscription_data(sub_id)
+                if sub_data:
+                    failure_text = _build_failure_message_text(
+                        source=sub_data.get("name", "未知订阅"),
+                        sub_type=sub_data.get("type", "未知"),
+                        failure_reason="stale_processing",
+                        error_detail="处理超时(卡住恢复)",
+                        retry_count=await redis_client.get_retry_count(sub_id),
+                    )
+                    await redis_client.enqueue_notification({
+                        "subscription_id": sub_id,
+                        "type": "telegram",
+                        "subscription_type": sub_data.get("type"),
+                        "ai_style": sub_data.get("ai_style", "normal"),
+                        "data": {
+                            "source": sub_data.get("name", "未知订阅"),
+                            "total": 0,
+                            "items": [],
+                            "summary": "",
+                            "ai_summary": failure_text,
+                            "skip_ai": True,
+                        },
+                        "timestamp": datetime.now().isoformat()
+                    })
                 recovered += 1
             if recovered:
                 logger.info(f"已恢复 {recovered} 个卡住的订阅")
@@ -225,6 +250,29 @@ class Scheduler:
                         "failed",
                         {"reason": "max_retries_exceeded", "retry_count": new_retry_count}
                     )
+                    # 入队失败通知
+                    failure_text = _build_failure_message_text(
+                        source=subscription_data.get("name", "未知订阅"),
+                        sub_type=subscription_data.get("type", "未知"),
+                        failure_reason="max_retries_exceeded",
+                        error_detail=result.get("error", ""),
+                        retry_count=new_retry_count,
+                    )
+                    await redis_client.enqueue_notification({
+                        "subscription_id": subscription_id,
+                        "type": "telegram",
+                        "subscription_type": subscription_data.get("type"),
+                        "ai_style": subscription_data.get("ai_style", "normal"),
+                        "data": {
+                            "source": subscription_data.get("name", "未知订阅"),
+                            "total": 0,
+                            "items": [],
+                            "summary": "",
+                            "ai_summary": failure_text,
+                            "skip_ai": True,
+                        },
+                        "timestamp": datetime.now().isoformat()
+                    })
                     
         except asyncio.CancelledError:
             logger.error(f"处理订阅 {subscription_id} 被取消")
@@ -233,12 +281,59 @@ class Scheduler:
                 "failed",
                 {"error": "订阅处理被取消", "reason": "cancelled"}
             )
+            # 入队失败通知
+            failure_text = _build_failure_message_text(
+                source=subscription_data.get("name", "未知订阅"),
+                sub_type=subscription_data.get("type", "未知"),
+                failure_reason="cancelled",
+                error_detail="订阅处理被取消",
+                retry_count=await redis_client.get_retry_count(subscription_id),
+            )
+            await redis_client.enqueue_notification({
+                "subscription_id": subscription_id,
+                "type": "telegram",
+                "subscription_type": subscription_data.get("type"),
+                "ai_style": subscription_data.get("ai_style", "normal"),
+                "data": {
+                    "source": subscription_data.get("name", "未知订阅"),
+                    "total": 0,
+                    "items": [],
+                    "summary": "",
+                    "ai_summary": failure_text,
+                    "skip_ai": True,
+                },
+                "timestamp": datetime.now().isoformat()
+            })
         except Exception as e:
             logger.error(f"处理订阅 {subscription_id} 时发生错误: {e}")
             # 增加重试计数
             new_retry_count = await redis_client.add_retry_count(subscription_id)
             if new_retry_count < settings.MAX_RETRY_COUNT:
                 await redis_client.enqueue_subscription(subscription_data)
+            else:
+                # 达到最大重试次数，入队失败通知
+                failure_text = _build_failure_message_text(
+                    source=subscription_data.get("name", "未知订阅"),
+                    sub_type=subscription_data.get("type", "未知"),
+                    failure_reason="exception",
+                    error_detail=str(e),
+                    retry_count=new_retry_count,
+                )
+                await redis_client.enqueue_notification({
+                    "subscription_id": subscription_id,
+                    "type": "telegram",
+                    "subscription_type": subscription_data.get("type"),
+                    "ai_style": subscription_data.get("ai_style", "normal"),
+                    "data": {
+                        "source": subscription_data.get("name", "未知订阅"),
+                        "total": 0,
+                        "items": [],
+                        "summary": "",
+                        "ai_summary": failure_text,
+                        "skip_ai": True,
+                    },
+                    "timestamp": datetime.now().isoformat()
+                })
     
     async def send_notifications(self):
         """发送通知"""
