@@ -84,6 +84,9 @@ class Scheduler:
         logger.info("开始检查订阅状态...")
         
         try:
+            # 恢复卡在 processing 状态的订阅
+            await self._recover_stale_processing()
+
             # 从Redis队列获取待处理的订阅
             while True:
                 subscription_data = await redis_client.dequeue_subscription()
@@ -98,6 +101,36 @@ class Scheduler:
             logger.error("检查订阅状态任务被取消")
         except Exception as e:
             logger.error(f"检查订阅状态时发生错误: {e}")
+
+    async def _recover_stale_processing(self):
+        """恢复卡在 processing 状态的订阅（超过10分钟无进展视为卡住）"""
+        try:
+            ids = await redis_client.get_all_subscription_ids()
+            now = datetime.now()
+            recovered = 0
+            for sub_id in ids:
+                status_data = await redis_client.get_subscription_status(sub_id)
+                if not status_data or status_data.get("status") != "processing":
+                    continue
+                updated_at = status_data.get("updated_at")
+                if not updated_at:
+                    continue
+                try:
+                    updated_dt = datetime.fromisoformat(updated_at)
+                except (ValueError, TypeError):
+                    continue
+                if (now - updated_dt).total_seconds() < 600:  # 10分钟
+                    continue
+                logger.warning(f"检测到卡住的订阅: {sub_id}, 最后更新: {updated_at}")
+                await redis_client.set_subscription_status(
+                    sub_id, "failed",
+                    {"error": "处理超时", "reason": "stale_processing"}
+                )
+                recovered += 1
+            if recovered:
+                logger.info(f"已恢复 {recovered} 个卡住的订阅")
+        except Exception as e:
+            logger.error(f"恢复卡住订阅时出错: {e}")
     
     async def process_subscription(self, subscription_data: Dict[str, Any]):
         """处理单个订阅"""

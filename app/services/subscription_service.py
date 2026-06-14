@@ -105,11 +105,12 @@ class SubscriptionService:
             else:
                 result = await self._process_custom_subscription(subscription_data)
             
-            # 设置状态为已完成
-            await redis_client.set_subscription_status(
-                subscription_id,
-                SubscriptionStatus.COMPLETED.value
-            )
+            # 仅在处理成功时设置状态为已完成
+            if result.get("success"):
+                await redis_client.set_subscription_status(
+                    subscription_id,
+                    SubscriptionStatus.COMPLETED.value
+                )
 
             return result
             
