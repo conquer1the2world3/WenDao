@@ -184,7 +184,8 @@ class NotificationService:
                 return {**result, "message_ids": [result.get("message_id")] if result.get("success") else [], "telegraph_url": None}
 
             telegram_style = data.get("ai_style", "normal")
-            telegraph_url = await self._create_telegraph_page(items, source, ai_summary, is_folo=is_folo, is_audio=is_audio)
+            source_type = sub_data.get("source_type", "")
+            telegraph_url = await self._create_telegraph_page(items, source, ai_summary, is_folo=is_folo, is_audio=is_audio, source_type=source_type)
 
             result1 = await self._send_summary_text(chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url, telegram_style, is_folo=is_folo, is_audio=is_audio)
 
@@ -367,14 +368,15 @@ class NotificationService:
             logger.warning(f"Telegram\u952e\u76d8\u7f16\u8f91\u5f02\u5e38: {e}")
             return {"success": False, "error": str(e)}
 
-    async def _create_telegraph_page(self, items: list, source: str, ai_summary: str = "", is_folo: bool = False, is_audio: bool = False) -> str:
+    async def _create_telegraph_page(self, items: list, source: str, ai_summary: str = "", is_folo: bool = False, is_audio: bool = False, source_type: str = "") -> str:
         try:
             import httpx
 
-            is_lingowhale = bool(items) and any(
+            is_lingowhale_legacy = bool(items) and any(
                 (it.get("theme_groups") or it.get("blocks") or it.get("daily_id"))
                 for it in items
             )
+            is_lingowhale = is_lingowhale_legacy or (source_type == "lingowhale_daily")
 
             async with httpx.AsyncClient(proxies=None, timeout=15) as client:
                 acct_resp = await client.post(
@@ -518,11 +520,6 @@ class NotificationService:
                                         "tag": "p",
                                         "children": [{"tag": "a", "attrs": {"href": entry_url}, "children": ["\u5728\u8bed\u9cb8\u4e2d\u67e5\u770b"]}],
                                     })
-                                if img:
-                                    nodes.append({
-                                        "tag": "img",
-                                        "attrs": {"src": img},
-                                    })
                                 nodes.append({"tag": "hr"})
 
                 else:
@@ -629,3 +626,15 @@ class NotificationService:
     async def _send_sms_notification(self, data: Dict[str, Any]) -> Dict[str, Any]:
         logger.warning(f"短信通知未实现: {data.get('subscription_id')}")
         return {"success": False, "error": "短信通知尚未实现，请使用telegram或webhook方式"}
+
+    async def send_token_expiration_warning(self, warning_message: str) -> Dict[str, Any]:
+        """发送语鲸 token 过期警告到 Telegram"""
+        bot_token = settings.TELEGRAM_BOT_TOKEN
+        chat_id = settings.TELEGRAM_CHAT_ID
+        if not bot_token or not chat_id:
+            return {"success": False, "error": "Telegram未配置"}
+        
+        return await self._call_telegram_api(
+            {"chat_id": chat_id, "text": warning_message, "parse_mode": "HTML"},
+            bot_id="token_warning",
+        )

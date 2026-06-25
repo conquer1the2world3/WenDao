@@ -411,7 +411,7 @@ async def test_lingowhale_subscription_processing_success():
         mock_all.return_value = all_payload
 
         svc = SubscriptionService()
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-lw-1",
             "name": "语鲸测试",
             "type": "lingowhale",
@@ -447,7 +447,7 @@ async def test_lingowhale_subscription_processing_list_failure():
         }
 
         svc = SubscriptionService()
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-lw-2",
             "name": "语鲸测试",
             "type": "lingowhale",
@@ -848,9 +848,10 @@ async def test_tg_create_lingowhale_subscription_body():
     assert captured["path"] == "/api/v1/subscriptions/"
     body = captured["body"]
     assert body["name"] == "我的语鲸"
-    assert body["type"] == "lingowhale"
+    assert body["type"] == "news"
     assert body["ai_style"] == "normal"
     assert body["notification_method"] == "telegram"
+    assert body["config"]["source"] == "lingowhale_daily"
     assert body["config"]["lingowhale_limit"] == 3
     assert body["config"]["include_detail"] is True
     assert 12345 not in tp._subscribe_sessions
@@ -897,7 +898,8 @@ async def test_tg_lingowhale_subscribe_full_flow():
     method, path, body = captured["calls"][0]
     assert method == "POST"
     assert path == "/api/v1/subscriptions/"
-    assert body["type"] == "lingowhale"
+    assert body["type"] == "news"
+    assert body["config"]["source"] == "lingowhale_daily"
     assert body["ai_style"] == "concise"
     assert body["notification_method"] == "telegram"
     assert body["config"]["lingowhale_limit"] == 0
@@ -958,7 +960,7 @@ async def test_ai_service_fallback_distinguishes_folo_and_news():
 
 @pytest.mark.asyncio
 async def test_lingowhale_subscription_sets_skip_ai():
-    """_process_lingowhale_subscription 应在 result.data 中直接填好 ai_summary 并设 skip_ai=True"""
+    """_process_lingowhale_daily 应在 result.data 中直接填好 ai_summary 并设 skip_ai=True"""
     from app.services.subscription_service import SubscriptionService
     from unittest.mock import AsyncMock, patch
 
@@ -995,7 +997,7 @@ async def test_lingowhale_subscription_sets_skip_ai():
 
     with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
                new=AsyncMock(return_value=fake_fetch_result)):
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-001",
             "name": "我的语鲸",
             "config": {"lingowhale_limit": 1, "include_detail": True, "lingowhale_use_ai": False},
@@ -1015,7 +1017,7 @@ async def test_lingowhale_subscription_sets_skip_ai():
 
 @pytest.mark.asyncio
 async def test_lingowhale_subscription_empty_items_renders_fallback():
-    """_process_lingowhale_subscription items 为空时 ai_summary 用默认文案"""
+    """_process_lingowhale_daily items 为空时 ai_summary 用默认文案"""
     from app.services.subscription_service import SubscriptionService
     from unittest.mock import AsyncMock, patch
 
@@ -1023,7 +1025,7 @@ async def test_lingowhale_subscription_empty_items_renders_fallback():
 
     with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
                new=AsyncMock(return_value={"success": True, "items": [], "pages_fetched": 0, "has_more": False, "subscribe_count": 0})):
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-002",
             "name": "我的语鲸",
             "config": {"lingowhale_limit": 0, "lingowhale_use_ai": False},
@@ -1036,7 +1038,7 @@ async def test_lingowhale_subscription_empty_items_renders_fallback():
 
 @pytest.mark.asyncio
 async def test_lingowhale_subscription_handles_fetch_failure():
-    """_process_lingowhale_subscription 抓取失败时返回 success=False 不发通知"""
+    """_process_lingowhale_daily 抓取失败时返回 success=False 不发通知"""
     from app.services.subscription_service import SubscriptionService
     from unittest.mock import AsyncMock, patch
 
@@ -1044,7 +1046,7 @@ async def test_lingowhale_subscription_handles_fetch_failure():
 
     with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
                new=AsyncMock(return_value={"success": False, "error": "10010 token expired"})):
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-003",
             "name": "我的语鲸",
             "config": {"lingowhale_limit": 1},
@@ -1067,7 +1069,7 @@ async def test_lingowhale_subscription_default_uses_ai():
     ]
     with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
                new=AsyncMock(return_value={"success": True, "items": fake_items, "pages_fetched": 1, "has_more": False, "subscribe_count": 1})):
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-ai-1",
             "name": "我的语鲸",
             "config": {"lingowhale_limit": 1, "include_detail": True},
@@ -1090,7 +1092,7 @@ async def test_lingowhale_subscription_explicit_use_ai_skips_skip_ai():
     svc = SubscriptionService()
     with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
                new=AsyncMock(return_value={"success": True, "items": [], "pages_fetched": 0, "has_more": False, "subscribe_count": 0})):
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-ai-2",
             "name": "我的语鲸",
             "config": {"lingowhale_limit": 0, "lingowhale_use_ai": True},
@@ -1114,7 +1116,7 @@ async def test_lingowhale_subscription_truncates_item_summary():
     ]
     with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
                new=AsyncMock(return_value={"success": True, "items": fake_items, "pages_fetched": 1, "has_more": False, "subscribe_count": 2})):
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-trunc",
             "name": "我的语鲸",
             "config": {"lingowhale_limit": 0, "include_detail": True},
@@ -1137,7 +1139,7 @@ async def test_lingowhale_subscription_custom_per_item_summary_max():
     fake_items = [{"title": "t", "summary": "a" * 100, "daily_id": "x"}]
     with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
                new=AsyncMock(return_value={"success": True, "items": fake_items, "pages_fetched": 1, "has_more": False, "subscribe_count": 1})):
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-custom",
             "name": "我的语鲸",
             "config": {"lingowhale_limit": 0, "lingowhale_item_summary_max": 50},
@@ -1159,7 +1161,7 @@ async def test_lingowhale_subscription_truncates_long_title():
     fake_items = [{"title": long_title, "summary": "s", "daily_id": "x"}]
     with patch("app.services.subscription_service.fetch_lingowhale_daily_all",
                new=AsyncMock(return_value={"success": True, "items": fake_items, "pages_fetched": 1, "has_more": False, "subscribe_count": 1})):
-        result = await svc._process_lingowhale_subscription({
+        result = await svc._process_lingowhale_daily({
             "id": "sub-title",
             "name": "我的语鲸",
             "config": {"lingowhale_limit": 0},

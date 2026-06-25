@@ -101,7 +101,10 @@ class SubscriptionService:
             elif subscription_type == "folo":
                 result = await self._process_folo_subscription(subscription_data)
             elif subscription_type == "lingowhale":
-                result = await self._process_lingowhale_subscription(subscription_data)
+                # 别名兼容：自动映射到 news + source=lingowhale_daily
+                subscription_data["type"] = "news"
+                subscription_data.setdefault("config", {}).setdefault("source", "lingowhale_daily")
+                result = await self._process_news_subscription(subscription_data)
             else:
                 result = await self._process_custom_subscription(subscription_data)
             
@@ -135,7 +138,19 @@ class SubscriptionService:
             }
     
     async def _process_news_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        """处理新闻订阅（知乎热榜）"""
+        """处理新闻订阅（根据 source 分发）"""
+        config = data.get("config", {})
+        source = config.get("source", "zhihu_hotlist")
+        
+        if source == "lingowhale_daily":
+            return await self._process_lingowhale_daily(data)
+        elif source == "zhihu_hotlist":
+            return await self._process_zhihu_hotlist(data)
+        else:
+            return {"success": False, "error": f"未知的 news source: {source}"}
+    
+    async def _process_zhihu_hotlist(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """处理知乎热榜订阅"""
         result = await self.content_fetcher.fetch_zhihu_hotlist(limit=20)
         if result.get("success"):
             items = result.get("items", [])[:10]
@@ -150,7 +165,6 @@ class SubscriptionService:
                     "summary": "\n".join(display_list),
                 }
             }
-        # 回退：返回错误信息，让重试机制处理
         return {
             "success": False,
             "needs_notification": False,
@@ -252,7 +266,7 @@ class SubscriptionService:
             "error": result.get("error", "抓取失败"),
         }
 
-    async def _process_lingowhale_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:
+    async def _process_lingowhale_daily(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """处理语鲸每日专属日报订阅"""
         config = data.get("config", {})
         user_id = config.get("lingowhale_user_id") or None

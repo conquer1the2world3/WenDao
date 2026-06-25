@@ -854,6 +854,26 @@ class TelegramPolling:
             f"Retry: {data.get('retry_count', 0)}/{data.get('max_retries', 3)}",
             f"Created: {data.get('created_at', '')[:10]}",
         ]
+        config = data.get("config", {})
+        if raw_type == "folo":
+            folo_limit = config.get("folo_limit")
+            folo_view_raw = config.get("folo_view")
+            view_names = {
+                -1: "全部", 0: "文章", 1: "社交", 2: "图片", 3: "视频", 4: "音频", 5: "通知"
+            }
+            if folo_view_raw is not None:
+                try:
+                    view_int = int(folo_view_raw)
+                except (ValueError, TypeError):
+                    view_int = None
+                view_name = view_names.get(view_int, folo_view_raw) if view_int is not None else folo_view_raw
+                lines.append(f"View: {view_name}")
+            if folo_limit is not None:
+                lines.append(f"Limit: {folo_limit}")
+        elif raw_type == "lingowhale":
+            lw_limit = config.get("lingowhale_limit")
+            if lw_limit is not None:
+                lines.append(f"期数: {lw_limit}")
         if status in ("failed", "retrying", "cancelled"):
             detail = await self._call_api("GET", f"/api/v1/subscriptions/{args[0]}/status")
             err = detail.get("status", {}).get("error") or detail.get("status", {}).get("reason")
@@ -1017,7 +1037,6 @@ class TelegramPolling:
                 return
             session["data"]["type"] = t
             if t == "reminder":
-                # 提醒类型跳过AI风格选择（反正不走AI）
                 session["data"]["ai_style"] = "normal"
                 session["step"] = "ask_notification"
                 await self._send_text(chat_id,
@@ -1026,6 +1045,43 @@ class TelegramPolling:
                     "telegram \u2014 \u63a8\u9001\u5230\u6b64\u804a\u5929\uff08\u63a8\u8350\uff09\n"
                     "webhook \u2014 HTTP \u56de\u8c03\n\n"
                     "\u56de\u590d telegram \u6216 webhook\uff0c\u6216\u76f4\u63a5\u56de\u590d 1 \u6216 2")
+            elif t == "news":
+                session["step"] = "ask_news_source"
+                await self._send_text(chat_id,
+                    "<b>\u9009\u62e9\u65b0\u95fb\u6765\u6e90</b>\n\n"
+                    "1 \u2014 zhihu_hotlist (\u77e5\u4e4e\u70ed\u699c)\n"
+                    "2 \u2014 lingowhale_daily (\u8bed\u9cb8\u65e5\u62a5)\n\n"
+                    "\u56de\u590d\u6570\u5b57 1-2")
+            else:
+                session["step"] = "ask_style"
+                await self._send_text(chat_id,
+                    "<b>\u521b\u5efa\u8ba2\u9605</b>\n\n"
+                    "\u8bf7\u9009\u62e9 AI \u7b80\u62a5\u98ce\u683c\uff1a\n"
+                    "normal \u2014 \u6807\u51c6\u7b80\u62a5\uff08\u9ed8\u8ba4\uff09\n"
+                    "concise \u2014 \u6781\u7b80\u901f\u89c8\n"
+                    "detailed \u2014 \u6df1\u5ea6\u5206\u6790\n"
+                    "humorous \u2014 \u5e7d\u9ed8\u8bc4\u8bba\n\n"
+                    "\u56de\u590d\u4e00\u4e2a\u98ce\u683c\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-4")
+
+        elif step == "ask_news_source":
+            source_map = {"1": "zhihu_hotlist", "2": "lingowhale_daily"}
+            s = source_map.get(text.strip())
+            if not s:
+                await self._send_text(chat_id, "\u65e0\u6548\u9009\u62e9\uff0c\u8bf7\u56de\u590d 1 \u6216 2")
+                return
+            session["data"]["news_source"] = s
+            if s == "lingowhale_daily":
+                session["step"] = "ask_lingowhale_limit"
+                await self._send_text(chat_id,
+                    "<b>\u521b\u5efa\u8bed\u9cb8\u8ba2\u9605</b>\n\n"
+                    "\u6bcf\u6b21\u63a8\u9001\u8981\u5305\u542b\u591a\u5c11\u671f\u65e5\u62a5\uff1f\n"
+                    "1 \u2014 \u4ec5\u4eca\u65e5 1 \u671f\uff08\u9ed8\u8ba4\uff09\n"
+                    "3 \u2014 \u8fd1 3 \u671f\n"
+                    "7 \u2014 \u8fd1 7 \u671f\n"
+                    "0 \u2014 \u5168\u90e8\u5386\u53f2\u65e5\u62a5\n\n"
+                    "\u9700\u8981\u4f7f\u7528\u670d\u52a1\u5668\u9ed8\u8ba4 token \u4e0e b-id\uff0c\u8bf7\u786e\u8ba4\u5728 .env \u4e2d\u5df2\u914d\u7f6e LINGOWHALE_*\u3002\n"
+                    "\u8fd8\u672a\u914d\u7f6e\u53ef\u8df3\u8fc7\uff0c\u540e\u7eed\u8c03\u7528 POST /api/v1/lingowhale/credentials \u52a8\u6001\u4e0a\u4f20\u3002\n\n"
+                    "\u56de\u590d\u6570\u5b57 0-30\uff0c\u6216\u76f4\u63a5\u56de\u590d 1")
             else:
                 session["step"] = "ask_style"
                 await self._send_text(chat_id,
@@ -1256,12 +1312,18 @@ class TelegramPolling:
         """根据已收集的参数调用API创建订阅"""
         sub_type = session["data"]["type"]
         if sub_type == "news":
-            config = {"source": "zhihu_hotlist"}
+            source = session["data"].get("news_source", "zhihu_hotlist")
+            config = {"source": source}
+            if source == "lingowhale_daily":
+                config["lingowhale_limit"] = int(session["data"].get("lingowhale_limit", 1))
+                config["include_detail"] = True
         elif sub_type == "lingowhale":
             config = {
+                "source": "lingowhale_daily",
                 "lingowhale_limit": int(session["data"].get("lingowhale_limit", 1)),
                 "include_detail": True,
             }
+            sub_type = "news"
         else:
             config = {}
         body = {
