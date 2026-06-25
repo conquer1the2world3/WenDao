@@ -182,11 +182,17 @@ class ContentFetcher:
                                            cursor: Optional[str]) -> Dict[str, Any]:
         """单次 Folo API 请求（内部方法）"""
         import aiohttp
+        
+        # 构建请求参数
         payload = {"view": folo_view, "limit": limit}
         if unread_only is not None:
             payload["unreadOnly"] = unread_only
         if cursor is not None:
             payload["pageParam"] = cursor
+        
+        # 所有 Folo 视图使用 read:false 参数，让 API 只返回未读条目
+        # Folo 网站使用此参数，经测试对所有视图有效
+        payload["read"] = False
 
         async with _create_session() as session:
             async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
@@ -866,3 +872,73 @@ async def fetch_lingowhale_daily_detail(daily_id: str) -> Dict[str, Any]:
     except Exception as e:
         logger.error(f"抓取语鲸每日日报详情失败: {e}")
         return {"success": False, "error": str(e), "data": None}
+
+
+def check_lingowhale_token_expiration() -> Dict[str, Any]:
+    """检查语鲸 token 过期状态"""
+    import time
+    from datetime import datetime
+    
+    result = {
+        "access_token": {"configured": False, "expired": False, "expires_at": None, "days_remaining": None},
+        "auth_token": {"configured": False, "expired": False, "expires_at": None, "days_remaining": None},
+        "needs_warning": False,
+        "warning_message": "",
+    }
+    
+    now = int(time.time())
+    warning_days = 3
+    
+    token = settings.LINGOWHALE_TOKEN
+    if token:
+        claims = _decode_lingowhale_jwt(token)
+        if claims and "exp" in claims:
+            exp = claims["exp"]
+            days_remaining = (exp - now) // 86400
+            result["access_token"] = {
+                "configured": True,
+                "expired": now > exp,
+                "expires_at": datetime.fromtimestamp(exp).isoformat(),
+                "days_remaining": days_remaining,
+            }
+        else:
+            result["access_token"]["configured"] = True
+            result["access_token"]["expired"] = True
+    
+    auth_token = settings.LINGOWHALE_AUTH_TOKEN
+    if auth_token:
+        claims = _decode_lingowhale_jwt(auth_token)
+        if claims and "exp" in claims:
+            exp = claims["exp"]
+            days_remaining = (exp - now) // 86400
+            result["auth_token"] = {
+                "configured": True,
+                "expired": now > exp,
+                "expires_at": datetime.fromtimestamp(exp).isoformat(),
+                "days_remaining": days_remaining,
+            }
+        else:
+            result["auth_token"]["configured"] = True
+            result["auth_token"]["expired"] = True
+    
+    warnings = []
+    
+    at = result["access_token"]
+    if at["configured"]:
+        if at["expired"]:
+            warnings.append("access-token 已过期")
+        elif at["days_remaining"] is not None and at["days_remaining"] <= warning_days:
+            warnings.append(f"access-token 将在 {at['days_remaining']} 天后过期")
+    
+    auth = result["auth_token"]
+    if auth["configured"]:
+        if auth["expired"]:
+            warnings.append("auth-token 已过期")
+        elif auth["days_remaining"] is not None and auth["days_remaining"] <= warning_days:
+            warnings.append(f"auth-token 将在 {auth['days_remaining']} 天后过期")
+    
+    result["needs_warning"] = bool(warnings)
+    if warnings:
+        result["warning_message"] = "⚠️ 语鲸 Token 状态异常：\n" + "\n".join(f"• {w}" for w in warnings) + "\n\n请尽快更新，否则日报推送将失败。\n更新方式：浏览器登录 lingowhale.com → F12 → Network → 复制 access-token / auth-token / b-id"
+    
+    return result

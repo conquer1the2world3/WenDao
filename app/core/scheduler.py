@@ -65,6 +65,15 @@ class Scheduler:
             replace_existing=True
         )
 
+        # 添加语鲸 token 过期检查任务（每天检查一次）
+        self.scheduler.add_job(
+            self.check_lingowhale_token,
+            IntervalTrigger(hours=24),
+            id="check_lingowhale_token",
+            name="检查语鲸Token过期",
+            replace_existing=True
+        )
+
         self.scheduler.start()
         self.is_running = True
         logger.info("任务调度器已启动")
@@ -423,6 +432,29 @@ class Scheduler:
                         logger.info(f"一次性提醒已移除cron: {sub['subscription_id']}")
         except Exception as e:
             logger.error(f"检查定时触发时发生错误: {e}")
+
+    async def check_lingowhale_token(self):
+        """检查语鲸 token 过期状态，必要时发送警告"""
+        try:
+            from app.services.content_fetcher import check_lingowhale_token_expiration
+            
+            result = check_lingowhale_token_expiration()
+            
+            if result["needs_warning"]:
+                logger.warning(f"语鲸 token 过期警告: {result['warning_message']}")
+                await self.notification_service.send_token_expiration_warning(result["warning_message"])
+            else:
+                at = result["access_token"]
+                auth = result["auth_token"]
+                days_info = []
+                if at["configured"] and at["days_remaining"] is not None:
+                    days_info.append(f"access-token: {at['days_remaining']}天")
+                if auth["configured"] and auth["days_remaining"] is not None:
+                    days_info.append(f"auth-token: {auth['days_remaining']}天")
+                if days_info:
+                    logger.info(f"语鲸 token 状态正常: {', '.join(days_info)}")
+        except Exception as e:
+            logger.error(f"检查语鲸 token 过期时发生错误: {e}")
 
 # 创建全局调度器实例
 scheduler = Scheduler()
