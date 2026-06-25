@@ -1070,28 +1070,15 @@ class TelegramPolling:
                 await self._send_text(chat_id, "\u65e0\u6548\u9009\u62e9\uff0c\u8bf7\u56de\u590d 1 \u6216 2")
                 return
             session["data"]["news_source"] = s
-            if s == "lingowhale_daily":
-                session["step"] = "ask_lingowhale_limit"
-                await self._send_text(chat_id,
-                    "<b>\u521b\u5efa\u8bed\u9cb8\u8ba2\u9605</b>\n\n"
-                    "\u6bcf\u6b21\u63a8\u9001\u8981\u5305\u542b\u591a\u5c11\u671f\u65e5\u62a5\uff1f\n"
-                    "1 \u2014 \u4ec5\u4eca\u65e5 1 \u671f\uff08\u9ed8\u8ba4\uff09\n"
-                    "3 \u2014 \u8fd1 3 \u671f\n"
-                    "7 \u2014 \u8fd1 7 \u671f\n"
-                    "0 \u2014 \u5168\u90e8\u5386\u53f2\u65e5\u62a5\n\n"
-                    "\u9700\u8981\u4f7f\u7528\u670d\u52a1\u5668\u9ed8\u8ba4 token \u4e0e b-id\uff0c\u8bf7\u786e\u8ba4\u5728 .env \u4e2d\u5df2\u914d\u7f6e LINGOWHALE_*\u3002\n"
-                    "\u8fd8\u672a\u914d\u7f6e\u53ef\u8df3\u8fc7\uff0c\u540e\u7eed\u8c03\u7528 POST /api/v1/lingowhale/credentials \u52a8\u6001\u4e0a\u4f20\u3002\n\n"
-                    "\u56de\u590d\u6570\u5b57 0-30\uff0c\u6216\u76f4\u63a5\u56de\u590d 1")
-            else:
-                session["step"] = "ask_style"
-                await self._send_text(chat_id,
-                    "<b>\u521b\u5efa\u8ba2\u9605</b>\n\n"
-                    "\u8bf7\u9009\u62e9 AI \u7b80\u62a5\u98ce\u683c\uff1a\n"
-                    "normal \u2014 \u6807\u51c6\u7b80\u62a5\uff08\u9ed8\u8ba4\uff09\n"
-                    "concise \u2014 \u6781\u7b80\u901f\u89c8\n"
-                    "detailed \u2014 \u6df1\u5ea6\u5206\u6790\n"
-                    "humorous \u2014 \u5e7d\u9ed8\u8bc4\u8bba\n\n"
-                    "\u56de\u590d\u4e00\u4e2a\u98ce\u683c\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-4")
+            session["step"] = "ask_style"
+            await self._send_text(chat_id,
+                "<b>\u521b\u5efa\u8ba2\u9605</b>\n\n"
+                "\u8bf7\u9009\u62e9 AI \u7b80\u62a5\u98ce\u683c\uff1a\n"
+                "normal \u2014 \u6807\u51c6\u7b80\u62a5\uff08\u9ed8\u8ba4\uff09\n"
+                "concise \u2014 \u6781\u7b80\u901f\u89c8\n"
+                "detailed \u2014 \u6df1\u5ea6\u5206\u6790\n"
+                "humorous \u2014 \u5e7d\u9ed8\u8bc4\u8bba\n\n"
+                "\u56de\u590d\u4e00\u4e2a\u98ce\u683c\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-4")
 
         elif step == "ask_style":
             style_map = {"1": "normal", "2": "concise", "3": "detailed", "4": "humorous"}
@@ -1139,7 +1126,7 @@ class TelegramPolling:
                     "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-7")
                 return
 
-            if session["data"].get("type") == "lingowhale":
+            if session["data"].get("type") == "lingowhale" or session["data"].get("news_source") == "lingowhale_daily":
                 session["step"] = "ask_lingowhale_limit"
                 await self._send_text(chat_id,
                     "<b>\u521b\u5efa\u8bed\u9cb8\u8ba2\u9605</b>\n\n"
