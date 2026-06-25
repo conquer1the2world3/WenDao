@@ -1022,18 +1022,17 @@ class TelegramPolling:
                 "\u8bf7\u8f93\u5165\u8ba2\u9605\u7c7b\u578b\uff1a\n"
                 "news  (\u65b0\u95fb\u8ba2\u9605\uff0c\u9ed8\u8ba4\u77e5\u4e4e\u70ed\u699c)\n"
                 "folo  (Folo RSS \u65f6\u95f4\u7ebf)\n"
-                "lingowhale  (\u8bed\u9cb8\u6bcf\u65e5\u4e13\u5c5e\u65e5\u62a5)\n"
                 "weather  (\u5929\u6c14)\n"
                 "stock  (\u80a1\u7968)\n"
                 "reminder  (\u63d0\u9192)\n"
                 "custom  (\u81ea\u5b9a\u4e49)\n\n"
-                "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-7")
+                "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-6")
 
         elif step == "ask_type":
-            type_map = {"1": "news", "2": "folo", "3": "lingowhale", "4": "weather", "5": "stock", "6": "reminder", "7": "custom"}
+            type_map = {"1": "news", "2": "folo", "3": "weather", "4": "stock", "5": "reminder", "6": "custom"}
             t = type_map.get(text.strip(), text.strip().lower())
-            if t not in ("news", "folo", "lingowhale", "weather", "stock", "reminder", "custom"):
-                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / folo / lingowhale / weather / stock / reminder / custom")
+            if t not in ("news", "folo", "weather", "stock", "reminder", "custom"):
+                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / folo / weather / stock / reminder / custom")
                 return
             session["data"]["type"] = t
             if t == "reminder":

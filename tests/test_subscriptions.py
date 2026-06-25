@@ -804,7 +804,7 @@ def test_tg_type_display_includes_lingowhale():
 
 @pytest.mark.asyncio
 async def test_tg_create_lingowhale_subscription_body():
-    """TG /subscribe 流程走到 lingowhale 时 _create_subscription 构建的 body 包含 lingowhale_limit"""
+    """TG /subscribe 流程走到 news→lingowhale_daily 时 _create_subscription 构建的 body 包含 lingowhale_limit"""
     from app.services.telegram_polling import TelegramPolling
 
     tp = TelegramPolling.__new__(TelegramPolling)
@@ -832,7 +832,8 @@ async def test_tg_create_lingowhale_subscription_body():
         "step": "ask_lingowhale_limit",
         "data": {
             "name": "我的语鲸",
-            "type": "lingowhale",
+            "type": "news",
+            "news_source": "lingowhale_daily",
             "ai_style": "normal",
             "notification_method": "telegram",
             "lingowhale_limit": 3,
@@ -840,7 +841,6 @@ async def test_tg_create_lingowhale_subscription_body():
     }
     await tp._handle_subscribe_conversation(chat_id=12345, text="3")
 
-    # 现在会先到 ask_schedule 步骤，选择 1=手动触发
     assert tp._subscribe_sessions[12345]["step"] == "ask_schedule"
     await tp._handle_subscribe_conversation(chat_id=12345, text="1")
 
@@ -859,7 +859,7 @@ async def test_tg_create_lingowhale_subscription_body():
 
 @pytest.mark.asyncio
 async def test_tg_lingowhale_subscribe_full_flow():
-    """完整 TG /subscribe 流程: 名称→类型(3)→风格(2)→通知(1)→lingowhale 期数(0)→创建"""
+    """完整 TG /subscribe 流程: 名称→类型(news)→来源(lingowhale_daily)→风格→通知→lingowhale 期数→创建"""
     from app.services.telegram_polling import TelegramPolling
 
     tp = TelegramPolling.__new__(TelegramPolling)
@@ -885,11 +885,10 @@ async def test_tg_lingowhale_subscribe_full_flow():
     assert tp._subscribe_sessions[99999]["step"] == "ask_name"
 
     transitions = []
-    for user_input in ["我的语鲸日报", "3", "2", "1", "0"]:
+    for user_input in ["我的语鲸日报", "news", "2", "2", "1", "0"]:
         await tp._handle_subscribe_conversation(chat_id=99999, text=user_input)
         transitions.append((user_input, tp._subscribe_sessions.get(99999, {}).get("step", "?")))
 
-    # "0" 选择 lingowhale_limit 后进入 ask_schedule，选 1=手动触发
     assert tp._subscribe_sessions.get(99999, {}).get("step") == "ask_schedule"
     await tp._handle_subscribe_conversation(chat_id=99999, text="1")
 
@@ -907,8 +906,8 @@ async def test_tg_lingowhale_subscribe_full_flow():
 
 
 @pytest.mark.asyncio
-async def test_tg_ask_type_rejects_unknown_but_accepts_lingowhale():
-    """ask_type 步骤: 'lingowhale' 接受并进入 ask_style, 'foo' 拒绝"""
+async def test_tg_ask_type_rejects_unknown_and_lingowhale():
+    """ask_type 步骤: 'lingowhale' 和 'foo' 都被拒绝"""
     from app.services.telegram_polling import TelegramPolling
 
     tp = TelegramPolling.__new__(TelegramPolling)
@@ -928,9 +927,10 @@ async def test_tg_ask_type_rejects_unknown_but_accepts_lingowhale():
     assert tp._subscribe_sessions[123]["step"] == "ask_type"
     assert any("无效" in t for t in sent)
 
+    sent.clear()
     await tp._handle_subscribe_conversation(chat_id=123, text="lingowhale")
-    assert tp._subscribe_sessions[123]["step"] == "ask_style"
-    assert tp._subscribe_sessions[123]["data"]["type"] == "lingowhale"
+    assert tp._subscribe_sessions[123]["step"] == "ask_type"
+    assert any("无效" in t for t in sent)
 
 
 @pytest.mark.asyncio
