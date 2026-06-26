@@ -436,6 +436,17 @@ class NotificationService:
                         nodes.append({"tag": "p", "children": [{"tag": "a", "attrs": {"href": item_url}, "children": ["\u67e5\u770b\u539f\u6587"]}]})
                     if audio_url:
                         nodes.append({"tag": "p", "children": [{"tag": "a", "attrs": {"href": audio_url}, "children": ["\u6536\u542c\u97f3\u9891"]}]})
+                    full_translation = item.get("full_translation", "")
+                    transcription = item.get("transcription", "")
+                    full_page_url = ""
+                    if full_translation and transcription:
+                        full_page_url = await self._create_audio_full_page(
+                            client, token, item_title, source, transcription, full_translation,
+                        )
+                    if full_page_url:
+                        nodes.append({"tag": "hr"})
+                        nodes.append({"tag": "p", "children": [
+                            {"tag": "a", "attrs": {"href": full_page_url}, "children": ["\U0001f4dd \u67e5\u770b\u5168\u6587\u8f6c\u5199\u4e0e\u7ffb\u8bd1"]}]})
                 elif is_lingowhale:
                     merged_groups: list = []
                     seen: dict = {}
@@ -591,6 +602,47 @@ class NotificationService:
                 return ""
         except (Exception, asyncio.CancelledError) as e:
             logger.warning(f"Telegraph\u5f02\u5e38: {e}")
+            return ""
+
+    async def _create_audio_full_page(
+        self, client, token: str, item_title: str, source: str,
+        transcription: str, full_translation: str,
+    ) -> str:
+        try:
+            nodes = []
+            if item_title:
+                nodes.append({"tag": "h3", "children": [item_title]})
+                nodes.append({"tag": "hr"})
+            nodes.append({"tag": "h3", "children": ["\U0001f399 \u82f1\u6587\u539f\u6587 (Full Transcription)"]})
+            for para in transcription.split("\n"):
+                para = para.strip()
+                if para:
+                    nodes.append({"tag": "p", "children": [para]})
+            nodes.append({"tag": "hr"})
+            nodes.append({"tag": "h3", "children": ["\U0001f4dd \u4e2d\u6587\u7ffb\u8bd1 (Chinese Translation)"]})
+            for para in full_translation.split("\n"):
+                para = para.strip()
+                if para:
+                    nodes.append({"tag": "p", "children": [para]})
+            page_title = f"{source} - \u5168\u6587\u8f6c\u5199\u4e0e\u7ffb\u8bd1"
+            page_resp = await client.post(
+                "https://api.telegra.ph/createPage",
+                json={
+                    "access_token": token,
+                    "title": page_title,
+                    "author_name": "AI\u8ba2\u9605\u52a9\u624b",
+                    "content": json.dumps(nodes, ensure_ascii=False),
+                },
+            )
+            page = page_resp.json()
+            if page.get("ok"):
+                url = page["result"]["url"]
+                logger.info(f"Telegraph \u5168\u6587\u9875\u9762\u521b\u5efa\u6210\u529f: {url}")
+                return url
+            logger.warning(f"Telegraph \u5168\u6587\u9875\u9762\u521b\u5efa\u5931\u8d25: {page}")
+            return ""
+        except Exception as e:
+            logger.warning(f"Telegraph \u5168\u6587\u9875\u9762\u5f02\u5e38: {e}")
             return ""
 
     async def _send_webhook_notification(self, data: Dict[str, Any]) -> Dict[str, Any]:

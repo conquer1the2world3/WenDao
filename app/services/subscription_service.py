@@ -236,6 +236,28 @@ class SubscriptionService:
                     except Exception as e:
                         logger.warning(f"Unexpected transcription error: {e}")
 
+            if view_category == "audio":
+                from app.services.ai_service import AIService
+                ai_svc = AIService()
+                for item in items:
+                    text = item.get("transcription", "")
+                    if not text:
+                        continue
+                    cache_key = "audio:full_translation:" + hashlib.md5(text[:2000].encode()).hexdigest()
+                    try:
+                        cached = await redis_client.get_cache(cache_key)
+                        if cached and cached.get("text"):
+                            item["full_translation"] = cached["text"]
+                            logger.info(f"Full translation cache hit: {item.get('title', '')[:40]}")
+                        else:
+                            logger.info(f"Generating full translation: {item.get('title', '')[:40]}")
+                            result_t = await ai_svc.generate_full_transcription_translation(text)
+                            if result_t.get("success"):
+                                item["full_translation"] = result_t["content"]
+                                await redis_client.set_cache(cache_key, {"text": result_t["content"]}, 30 * 24 * 3600)
+                    except Exception as e:
+                        logger.warning(f"Full translation failed: {e}")
+
             display_list = []
             for i, item in enumerate(items):
                 title = item.get("title", "")
