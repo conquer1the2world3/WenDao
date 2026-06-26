@@ -54,7 +54,7 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "{data_str}"
         ),
         "temperature": 0.4,
-        "max_tokens": 800,
+        "max_tokens": 1000,
     },
     "detailed": {
         "prompt": (
@@ -88,7 +88,7 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "{data_str}"
         ),
         "temperature": 0.5,
-        "max_tokens": 1400,
+        "max_tokens": 1600,
     },
     "humorous": {
         "prompt": (
@@ -119,7 +119,7 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "{data_str}"
         ),
         "temperature": 0.7,
-        "max_tokens": 1200,
+        "max_tokens": 800,
     },
     "en_concise": {
         "prompt": (
@@ -531,6 +531,21 @@ AUDIO_TRANSLATION_PROMPT: Dict[str, Any] = {
     "max_tokens": 1200,
 }
 
+AUDIO_FULL_TRANSLATION_PROMPT: Dict[str, Any] = {
+    "prompt": (
+        "你是一位专业的英中翻译。以下是英语播客的完整转录文本。\n"
+        "请将其翻译为中文，要求：\n"
+        "• 逐段翻译，保持原文段落结构\n"
+        "• 翻译要自然流畅，不要生硬直译\n"
+        "• 专有名词保留英文并在括号内给出中文解释\n"
+        "• 使用纯文本格式，不要Markdown\n\n"
+        "转录文本：\n"
+        "{transcription}"
+    ),
+    "temperature": 0.3,
+    "max_tokens": 8000,
+}
+
 
 def detect_language(items: list) -> str:
     text = ""
@@ -727,6 +742,25 @@ class AIService:
         except Exception as e:
             logger.error(f"生成AI通知内容失败: {e}")
             return await self._fallback_content(context, items_text if 'items_text' in dir() else "")
+
+    async def generate_full_transcription_translation(self, transcription: str) -> Dict[str, Any]:
+        try:
+            prompt = AUDIO_FULL_TRANSLATION_PROMPT["prompt"].format(
+                transcription=transcription[:8000]
+            )
+            result = await self.call_openai_api(
+                prompt,
+                AUDIO_FULL_TRANSLATION_PROMPT["max_tokens"],
+                AUDIO_FULL_TRANSLATION_PROMPT["temperature"],
+            )
+            content = (result.get("content") or "").strip()
+            content = _strip_markdown(content)
+            if result.get("success") and content:
+                return {"success": True, "content": content}
+            return {"success": False, "error": "LLM返回为空"}
+        except Exception as e:
+            logger.error(f"生成全文翻译失败: {e}")
+            return {"success": False, "error": str(e)}
 
     async def _fallback_content(self, context: Dict[str, Any], items_text: str = "") -> Dict[str, Any]:
         data = context.get("data", {})
