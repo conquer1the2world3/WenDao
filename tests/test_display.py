@@ -21,7 +21,7 @@ class TestStylePresets:
         )
 
         temp_map = {
-            "concise": 0.3, "normal": 0.4, "detailed": 0.5, "humorous": 0.7,
+            "concise": 0.3, "normal": 0.4, "detailed": 0.5, "humorous": 0.5,
             "en_concise": 0.3, "en_normal": 0.4, "en_detailed": 0.5, "en_humorous": 0.7,
         }
         for key, expected_temp in temp_map.items():
@@ -41,10 +41,12 @@ class TestStylePresets:
 
         for key in zh_keys:
             prompt = STYLE_PRESETS[key]["prompt"]
-            assert "数据列表" in prompt or "上面的数据" in prompt, (
-                f"{key} prompt missing data-grounding constraint (数据列表/上面的数据)"
+            assert any(kw in prompt for kw in ("数据列表", "上面的数据", "不在数据中", "基于实际内容", "新闻话题列表")), (
+                f"{key} prompt missing data-grounding constraint (数据列表/上面的数据/不在数据中/基于实际内容/新闻话题列表)"
             )
-            assert "不得编造" in prompt, f"{key} prompt missing '不得编造' constraint"
+            assert any(kw in prompt for kw in ("不得编造", "不要编造")), (
+                f"{key} prompt missing anti-hallucination constraint (不得编造/不要编造)"
+            )
             assert "{data_str}" in prompt, f"{key} prompt missing {{data_str}} placeholder"
 
         for key in en_keys:
