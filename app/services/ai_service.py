@@ -32,6 +32,9 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.3,
         "max_tokens": 600,
+        "top_p": 0.85,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     },
     "normal": {
         "prompt": (
@@ -59,6 +62,9 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.4,
         "max_tokens": 1000,
+        "top_p": 0.9,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     },
     "detailed": {
         "prompt": (
@@ -86,6 +92,9 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.5,
         "max_tokens": 1600,
+        "top_p": 0.95,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     },
     "humorous": {
         "prompt": (
@@ -112,6 +121,9 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.5,
         "max_tokens": 800,
+        "top_p": 1.0,
+        "frequency_penalty": 0.2,
+        "presence_penalty": 0.0,
     },
     "en_concise": {
         "prompt": (
@@ -132,6 +144,9 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.3,
         "max_tokens": 600,
+        "top_p": 0.85,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     },
     "en_normal": {
         "prompt": (
@@ -159,6 +174,9 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.4,
         "max_tokens": 500,
+        "top_p": 0.9,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     },
     "en_detailed": {
         "prompt": (
@@ -191,6 +209,9 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.5,
         "max_tokens": 1200,
+        "top_p": 0.95,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     },
     "en_humorous": {
         "prompt": (
@@ -221,6 +242,9 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.7,
         "max_tokens": 1200,
+        "top_p": 1.0,
+        "frequency_penalty": 0.2,
+        "presence_penalty": 0.0,
     },
 }
 
@@ -246,6 +270,9 @@ LINGOWHALE_STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.3,
         "max_tokens": 600,
+        "top_p": 0.85,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     },
     "normal": {
         "prompt": (
@@ -270,6 +297,9 @@ LINGOWHALE_STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.4,
         "max_tokens": 1000,
+        "top_p": 0.9,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     },
     "detailed": {
         "prompt": (
@@ -293,6 +323,9 @@ LINGOWHALE_STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.5,
         "max_tokens": 1600,
+        "top_p": 0.95,
+        "frequency_penalty": 0.0,
+        "presence_penalty": 0.0,
     },
     "humorous": {
         "prompt": (
@@ -317,6 +350,9 @@ LINGOWHALE_STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
         ),
         "temperature": 0.5,
         "max_tokens": 800,
+        "top_p": 1.0,
+        "frequency_penalty": 0.2,
+        "presence_penalty": 0.0,
     },
 }
 
@@ -521,6 +557,9 @@ AUDIO_TRANSLATION_PROMPT: Dict[str, Any] = {
     ),
     "temperature": 0.4,
     "max_tokens": 1200,
+    "top_p": 0.9,
+    "frequency_penalty": 0.0,
+    "presence_penalty": 0.0,
 }
 
 AUDIO_FULL_TRANSLATION_PROMPT: Dict[str, Any] = {
@@ -571,6 +610,18 @@ def _strip_markdown(text: str) -> str:
 
 class AIService:
     """AI服务"""
+
+    @staticmethod
+    def _get_model_for_type(subscription_type: str, config: Optional[Dict[str, Any]] = None) -> str:
+        if config and config.get("model"):
+            return config["model"]
+        return "qwen3:8b"
+
+    @staticmethod
+    def _get_fallback_model(subscription_type: str, config: Optional[Dict[str, Any]] = None) -> str:
+        if config and config.get("model"):
+            return settings.OPENAI_MODEL
+        return "qwen3:4b"
 
     async def generate_smart_reply(self, context: Dict[str, Any]) -> Dict[str, Any]:
         """生成智能回复（webhooks回调用）"""
@@ -679,12 +730,18 @@ class AIService:
                 prompt = custom_template.replace("{data_str}", data_str)
                 temperature = ai_temperature or 0.7
                 max_tokens = 800
+                top_p = 0.9
+                frequency_penalty = 0.0
+                presence_penalty = 0.0
             else:
                 if is_lingowhale:
                     preset = LINGOWHALE_STYLE_PRESETS.get(ai_style, LINGOWHALE_STYLE_PRESETS["normal"])
                     prompt = preset["prompt"].format(data_str=data_str)
                     temperature = ai_temperature if ai_temperature is not None else preset["temperature"]
                     max_tokens = preset["max_tokens"]
+                    top_p = preset.get("top_p")
+                    frequency_penalty = preset.get("frequency_penalty")
+                    presence_penalty = preset.get("presence_penalty")
                 elif is_folo:
                     transcription = context.get("transcription", "")
                     if folo_view_category == "audio" and transcription:
@@ -697,6 +754,9 @@ class AIService:
                             else AUDIO_TRANSLATION_PROMPT["temperature"]
                         )
                         max_tokens = AUDIO_TRANSLATION_PROMPT["max_tokens"]
+                        top_p = AUDIO_TRANSLATION_PROMPT.get("top_p")
+                        frequency_penalty = AUDIO_TRANSLATION_PROMPT.get("frequency_penalty")
+                        presence_penalty = AUDIO_TRANSLATION_PROMPT.get("presence_penalty")
                     else:
                         lang_key = "en" if language == "en" else "zh"
                         view_params = FOLO_STYLE_PARAMS.get(folo_view_category, FOLO_STYLE_PARAMS["default"])
@@ -709,14 +769,20 @@ class AIService:
                         )
                         temperature = ai_temperature if ai_temperature is not None else style_params["temperature"]
                         max_tokens = style_params["max_tokens"]
+                        top_p = 0.9
+                        frequency_penalty = 0.0
+                        presence_penalty = 0.0
                 else:
                     style_key = f"{language}_{ai_style}" if language == "en" else ai_style
                     preset = STYLE_PRESETS.get(style_key, STYLE_PRESETS.get(ai_style, STYLE_PRESETS["normal"]))
                     prompt = preset["prompt"].format(data_str=data_str)
                     temperature = ai_temperature if ai_temperature is not None else preset["temperature"]
                     max_tokens = preset["max_tokens"]
+                    top_p = preset.get("top_p")
+                    frequency_penalty = preset.get("frequency_penalty")
+                    presence_penalty = preset.get("presence_penalty")
 
-            result = await self.call_openai_api(prompt, max_tokens, temperature)
+            result = await self.call_openai_api(prompt, max_tokens, temperature, top_p=top_p, frequency_penalty=frequency_penalty, presence_penalty=presence_penalty)
             content = (result.get("content") or "").strip()
             content = _strip_markdown(content)
             if result.get("success") and content:
@@ -777,7 +843,16 @@ class AIService:
         result_type = "lingowhale" if is_lingowhale else ("folo" if is_folo else "news")
         return {"success": True, "content": fallback, "type": result_type}
 
-    async def call_openai_api(self, prompt: str, max_tokens: Optional[int] = None, temperature: Optional[float] = None) -> Dict[str, Any]:
+    async def call_openai_api(
+        self,
+        prompt: str,
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        model: Optional[str] = None,
+        top_p: Optional[float] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
+    ) -> Dict[str, Any]:
         if not settings.OPENAI_API_KEY:
             logger.warning("OpenAI API密钥未配置")
             return {"success": False, "error": "OpenAI API密钥未配置"}
@@ -790,12 +865,20 @@ class AIService:
                 timeout=120.0,
             )
 
-            response = await client.chat.completions.create(
-                model=settings.OPENAI_MODEL,
+            kwargs = dict(
+                model=model or settings.OPENAI_MODEL,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=max_tokens or settings.OPENAI_MAX_TOKENS,
                 temperature=temperature if temperature is not None else settings.OPENAI_TEMPERATURE,
             )
+            if top_p is not None:
+                kwargs["top_p"] = top_p
+            if frequency_penalty is not None:
+                kwargs["frequency_penalty"] = frequency_penalty
+            if presence_penalty is not None:
+                kwargs["presence_penalty"] = presence_penalty
+
+            response = await client.chat.completions.create(**kwargs)
 
             content = (response.choices[0].message.content or "").strip()
             if not content:

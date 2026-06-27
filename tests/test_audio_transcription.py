@@ -112,7 +112,7 @@ class TestAudioTranslationPrompt:
         svc = AIService()
         captured_prompt = {}
 
-        async def mock_call(prompt, max_tokens, temp):
+        async def mock_call(prompt, max_tokens, temp, **kwargs):
             captured_prompt["prompt"] = prompt
             return {"success": True, "content": "摘要：测试内容\n词汇：test — 测试"}
 
