@@ -15,6 +15,7 @@ async def rag_query(request: RAGQueryRequest):
         result = await rag_service.query(
             question=request.question,
             top_k=request.top_k,
+            score_threshold=request.score_threshold,
         )
         return RAGQueryResponse(
             answer=result["answer"],

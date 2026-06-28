@@ -5,6 +5,7 @@ from typing import Any, Dict, List, Optional
 class RAGQueryRequest(BaseModel):
     question: str = Field(..., min_length=1, max_length=500, description="用户问题")
     top_k: int = Field(5, ge=1, le=20, description="检索数量")
+    score_threshold: float = Field(0.55, ge=0.0, le=1.0, description="最低相似度阈值，低于此值的结果将被过滤")
 
 
 class RAGSource(BaseModel):

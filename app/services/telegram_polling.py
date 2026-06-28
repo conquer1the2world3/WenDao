@@ -961,7 +961,7 @@ class TelegramPolling:
             logger.warning(f"RAG\u8fdb\u5ea6\u6d88\u606f\u53d1\u9001\u5931\u8d25: {e}")
             msg_id = None
         try:
-            data = await self._call_api("POST", "/api/v1/rag/query", {"question": question, "top_k": 3})
+            data = await self._call_api("POST", "/api/v1/rag/query", {"question": question, "top_k": 10})
             answer = data.get("answer", "\u67e5\u8be2\u5931\u8d25")
             sources = data.get("sources", [])
             lines = [f"<b>RAG \u67e5\u8be2\u7ed3\u679c</b>\n", answer]
