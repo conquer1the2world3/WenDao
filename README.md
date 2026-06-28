@@ -39,9 +39,13 @@
 - **轮询服务**：独立长轮询监听 callback_query，与应用同一进程运行
 
 ### RAG 检索增强生成
-- **向量索引**：Ollama `nomic-embed-text` 生成 embedding，纯 Python 余弦相似度搜索（无 numpy 依赖）
+- **向量索引**：Ollama `qwen3-embedding:8b`（4096 维，MTEB 70.58）生成 embedding
+- **混合检索**：余弦相似度（0.7） + BM25 关键词（0.3）融合打分，兼顾语义和精确匹配
+- **分数阈值**：默认 0.55，低于阈值的结果自动过滤，避免噪声干扰
+- **来源加权**：查询命中来源关键词（知乎/语鲸/folo 等）自动 +0.10 加分
+- **BM25 纯 Python**：无外部依赖，中文重叠 bigram tokenize，支持中日韩文
 - **持久化**：embeddings 和 metadata 持久化到 Redis，重启自动恢复
-- **增量更新**：新推送到达时自动加入索引
+- **增量更新**：新推送到达时自动加入索引，BM25 索引惰性重建
 - **自然语言查询**：基于历史推送内容进行问答
 
 ### Webhook 系统
@@ -80,7 +84,7 @@
 | 推送 | Telegram Bot API (InlineKeyboard, sendMediaGroup, editMessageText) |
 | 调度 | APScheduler (AsyncIOScheduler) |
 | 音频转录 | faster-whisper (GPU/CUDA, large-v3 模型) |
-| Embedding | nomic-embed-text (纯 Python 余弦相似度) |
+| Embedding | qwen3-embedding:8b (4096 维, BM25+余弦混合检索) |
 | 长文 | Telegraph API |
 | HTTP | httpx + aiohttp |
 | 容器 | Docker + Docker Compose |
@@ -495,10 +499,23 @@ Bot 还提供一组命令（与推送消息共用一个 `telegram_polling` 长�
 
 ### RAG 查询历史
 
+支持自然语言语义搜索 + 关键词精确匹配（BM25 混合检索），默认过滤低分结果。
+
 ```bash
+# 语义搜索
 curl -X POST "http://localhost:8000/api/v1/rag/query" \
   -H "Content-Type: application/json" \
   -d '{"question": "最近科技圈有什么大新闻？"}'
+
+# 关键词搜索（BM25 + 来源加权优先命中语鲸记录）
+curl -X POST "http://localhost:8000/api/v1/rag/query" \
+  -H "Content-Type: application/json" \
+  -d '{"question": "语鲸日报", "top_k": 5}'
+
+# 调低阈值查看更多结果
+curl -X POST "http://localhost:8000/api/v1/rag/query" \
+  -H "Content-Type: application/json" \
+  -d '{"question": "特斯拉", "score_threshold": 0.4, "top_k": 10}'
 ```
 
 ## 已知限制
