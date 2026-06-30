@@ -57,11 +57,17 @@ class TelegramPolling:
     async def _poll_loop(self):
         while self._running:
             try:
-                await self._poll_once()
+                await asyncio.wait_for(self._poll_once(), timeout=120)
             except asyncio.CancelledError:
                 break
             except asyncio.TimeoutError:
-                logger.debug("Telegram轮询超时（预期行为），继续下一轮")
+                logger.debug("Telegram轮询超时（非预期卡死，重建session）")
+                try:
+                    await self._session.close()
+                except Exception:
+                    pass
+                self._session = self._create_session()
+                await asyncio.sleep(1)
             except aiohttp.ClientConnectionError as e:
                 logger.debug(f"Telegram轮询连接断开（代理空闲断开）: {e}")
                 await self._session.close()

@@ -31,7 +31,7 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "{data_str}"
         ),
         "temperature": 0.3,
-        "max_tokens": 600,
+        "max_tokens": 1000,
         "top_p": 0.85,
         "frequency_penalty": 0.0,
         "presence_penalty": 0.0,
@@ -143,7 +143,7 @@ STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "{data_str}"
         ),
         "temperature": 0.3,
-        "max_tokens": 600,
+        "max_tokens": 1000,
         "top_p": 0.85,
         "frequency_penalty": 0.0,
         "presence_penalty": 0.0,
@@ -269,7 +269,7 @@ LINGOWHALE_STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
             "{data_str}"
         ),
         "temperature": 0.3,
-        "max_tokens": 600,
+        "max_tokens": 1000,
         "top_p": 0.85,
         "frequency_penalty": 0.0,
         "presence_penalty": 0.0,
@@ -656,7 +656,13 @@ class AIService:
             language = "zh"
 
             is_folo = source_type == "folo"
-            is_lingowhale = source_type == "lingowhale"
+            is_lingowhale = (
+                source_type == "lingowhale"
+                or any(
+                    item.get("theme_groups") or item.get("blocks") or item.get("daily_id")
+                    for item in items
+                )
+            )
             folo_view_category = data.get("folo_view_category", "default") if is_folo else None
 
             items_text = ""
