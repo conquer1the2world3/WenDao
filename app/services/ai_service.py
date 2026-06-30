@@ -656,13 +656,7 @@ class AIService:
             language = "zh"
 
             is_folo = source_type == "folo"
-            is_lingowhale = (
-                source_type == "lingowhale"
-                or any(
-                    item.get("theme_groups") or item.get("blocks") or item.get("daily_id")
-                    for item in items
-                )
-            )
+            is_lingowhale = source_type == "lingowhale"
             folo_view_category = data.get("folo_view_category", "default") if is_folo else None
 
             items_text = ""
