@@ -406,7 +406,7 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• 使用纯文本格式，不要Markdown标记语法"
             ),
             "styles": {
-                "concise": {"instruction": "每用一句话概括每条动态的核心内容。", "constraint": "总字数不超过100字", "temperature": 0.3, "max_tokens": 500},
+                "concise": {"instruction": "每用一句话概括每条动态的核心内容。", "constraint": "总字数不超过100字", "temperature": 0.3, "max_tokens": 1000},
                 "normal": {"instruction": "按来源频道分类汇总这些动态。", "constraint": "总字数不超过400字", "temperature": 0.4, "max_tokens": 800},
                 "detailed": {"instruction": "分析各频道活跃度和内容主题分布。", "constraint": "总字数不超过600字", "temperature": 0.5, "max_tokens": 1200},
                 "humorous": {"instruction": "挑最有意思的动态用幽默口吻点评。", "constraint": "不要过于刻薄或低俗，总字数不超过300字", "temperature": 0.7, "max_tokens": 800},
@@ -423,7 +423,7 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• Use plain text only, no Markdown"
             ),
             "styles": {
-                "concise": {"instruction": "Summarize each post in one sentence.", "constraint": "Keep under 100 words", "temperature": 0.3, "max_tokens": 500},
+                "concise": {"instruction": "Summarize each post in one sentence.", "constraint": "Keep under 100 words", "temperature": 0.3, "max_tokens": 1000},
                 "normal": {"instruction": "Group posts by channel and summarize.", "constraint": "Keep under 400 words", "temperature": 0.4, "max_tokens": 800},
                 "detailed": {"instruction": "Analyze activity distribution and content themes across channels.", "constraint": "Keep under 600 words", "temperature": 0.5, "max_tokens": 1200},
                 "humorous": {"instruction": "Pick the most interesting posts and add witty commentary.", "constraint": "Not too harsh or vulgar, keep under 300 words", "temperature": 0.7, "max_tokens": 800},
