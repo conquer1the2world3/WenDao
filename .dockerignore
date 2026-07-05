@@ -1,0 +1,70 @@
+# Version control
+.git/
+.gitignore
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Logs
+logs/
+*.log
+
+# Runtime data
+data/
+dump.rdb
+
+# Environment files (sensitive)
+.env
+.env.local
+.env.*.local
+
+# Documentation
+docs/
+*.md
+!README.md
+
+# Tests
+tests/
+
+# Docker
+Dockerfile
+Dockerfile.simple
+docker-compose.yml
+.dockerignore
+
+# OpenCode workspace state
+.opencode/
+omo/
+
+# Redis config (mounted via volume)
+config/redis.conf
+
+# Scripts
+scripts/

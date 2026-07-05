@@ -1,0 +1,79 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run tests
+        run: python -m pytest tests/ -v
+
+  deploy:
+    name: Deploy to Server
+    runs-on: self-hosted
+    needs: test
+    steps:
+      - name: Pull latest code and restart
+        working-directory: /mnt/e/ai-subscription-assistant
+        run: |
+          set -e
+          echo "=== Pulling latest code ==="
+          git pull origin main
+
+          echo ""
+          echo "=== Building Docker images ==="
+          docker compose build
+
+          echo ""
+          echo "=== Restarting services ==="
+          # Kill existing server on port 8000
+          docker compose down 2>/dev/null || true
+          docker compose up -d
+
+          echo ""
+          echo "=== Waiting for health check ==="
+          sleep 15
+          curl -sf http://localhost:8000/api/v1/health/liveness || {
+            echo "Health check failed. Showing logs:"
+            docker compose logs --tail=30 app
+            exit 1
+          }
+
+          echo ""
+          echo "=== Cleaning up old images ==="
+          docker image prune -f
+
+          echo ""
+          echo "=== Deployment completed! ==="
+
+      - name: Verify deployment
+        working-directory: /mnt/e/ai-subscription-assistant
+        run: |
+          echo "=== Service Status ==="
+          docker compose ps
+
+          echo ""
+          echo "=== Health Check ==="
+          curl -s http://localhost:8000/api/v1/health/ | python3 -m json.tool
+
+          echo ""
+          echo "=== Recent Logs ==="
+          docker compose logs --tail=10 app

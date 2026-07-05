@@ -20,11 +20,25 @@ ENV PATH="/opt/venv/bin:$PATH"
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# 阶段2：运行阶段
-FROM python:3.11-slim
+# 阶段2：运行阶段（支持 GPU）
+FROM nvidia/cuda:12.2.0-runtime-ubuntu22.04
+
+# 设置环境变量
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# 安装 Python 3.11 和系统依赖
+RUN apt-get update && apt-get install -y \
+    python3.11 \
+    python3.11-venv \
+    python3-pip \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3.11 /usr/bin/python
 
 # 创建非root用户
-RUN groupadd -r appuser && useradd -r -g appuser appuser
+RUN groupadd -r appuser && useradd -r -g appuser -m appuser
 
 # 设置工作目录
 WORKDIR /app
@@ -33,9 +47,8 @@ WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# 复制应用代码和测试
+# 复制应用代码
 COPY --chown=appuser:appuser app/ ./app/
-COPY --chown=appuser:appuser tests/ ./tests/
 
 # 创建必要的目录
 RUN mkdir -p /app/logs /app/data && \
@@ -48,7 +61,7 @@ USER appuser
 EXPOSE 8000
 
 # 健康检查
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/health/liveness')" || exit 1
 
 # 启动应用
