@@ -267,6 +267,7 @@ python3 -m pytest tests/ -v
 | `OPENAI_MODEL` | deepseek-r1:14b | 模型名称 |
 | `OPENAI_MAX_TOKENS` | 500 | 最大生成 Token |
 | `OPENAI_TEMPERATURE` | 0.7 | 默认温度 |
+| `OLLAMA_THINK` | true | Ollama 思考模式开关。设 `false` 走原生 `/api/generate` 且 `think=false`，reasoning 模型（qwen3.5）秒级返回，摘要类任务推荐关闭 |
 | `REDIS_HOST` | localhost | |
 | `REDIS_PORT` | 6379 | Docker 映射 6380 |
 | `REDIS_DB` | 0 | |

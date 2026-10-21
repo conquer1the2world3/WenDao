@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     OPENAI_MODEL: str = "gpt-3.5-turbo"
     OPENAI_MAX_TOKENS: int = 500
     OPENAI_TEMPERATURE: float = 0.7
+    OLLAMA_THINK: bool = True
 
     # Redis配置
     REDIS_HOST: str = "localhost"

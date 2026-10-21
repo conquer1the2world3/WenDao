@@ -2,10 +2,14 @@ import asyncio
 import logging
 from typing import Dict, Any, Optional
 import json
+import re
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
+
+FOLO_AI_DATA_BUDGET = 4500
+_SOURCE_SUFFIX_RE = re.compile(r"\s*[-–—|]\s*(Telegram Channel|YouTube|RSSHub|WeChat|知乎)\s*$", re.I)
 
 STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
     "concise": {
@@ -357,6 +361,49 @@ LINGOWHALE_STYLE_PRESETS: Dict[str, Dict[str, Any]] = {
 }
 
 
+def _build_folo_items_text(items: list) -> str:
+    """拼给 Folo AI 摘要的条目文本。
+
+    总量必须控制在 FOLO_AI_DATA_BUDGET 内：实测输入超过约 5000 字时，
+    qwen3.5 会放弃编号格式改成连成一段的流水账。
+    """
+    count = max(1, len(items))
+    per_item = FOLO_AI_DATA_BUDGET // count
+    title_len = min(80, max(20, per_item // 2))
+    source_len = min(24, max(0, per_item // 6))
+    summary_len = max(0, min(200, per_item - title_len - source_len))
+    lines = []
+    for i, item in enumerate(items):
+        title = (item.get("title") or "").strip()
+        source = _SOURCE_SUFFIX_RE.sub("", (item.get("feed_title") or item.get("author") or "").strip())
+        summary = (item.get("summary") or "").strip()
+        line = f"{i+1}. {title[:title_len]}"
+        if source:
+            line += f" ({source[:source_len]})"
+        if summary and not summary.startswith(title[:title_len]):
+            line += f"\n   {summary[:summary_len]}"
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
+def _folo_style_limits(total_items: int) -> Dict[str, int]:
+    """按条目数计算 Folo 摘要的精选条数和各样式字数上限"""
+    count = max(1, total_items or 1)
+    if count <= 5:
+        pick = count
+    elif count <= 20:
+        pick = 8
+    else:
+        pick = 10
+    return {
+        "pick": pick,
+        "concise": max(100, min(400, count * 30)),
+        "normal": max(300, min(600, count * 60)),
+        "detailed": max(400, min(800, count * 100)),
+        "humorous": max(200, min(400, count * 40)),
+    }
+
+
 FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
     "article": {
         "zh": {
@@ -370,10 +417,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• 使用纯文本格式，不要Markdown标记语法"
             ),
             "styles": {
-                "concise": {"instruction": "用一句语概括每篇文章的核心内容，输出极简速览。", "constraint": "总字数不超过150字", "temperature": 0.3, "max_tokens": 600},
-                "normal": {"instruction": "生成一份标准简报，列出每篇文章的标题、来源和核心要点。", "constraint": "总字数不超过300字", "temperature": 0.4, "max_tokens": 800},
-                "detailed": {"instruction": "做深度解读，分析每篇文章的背景、关键洞察和延伸思考。", "constraint": "每条解读不少于50字，总字数不超过600字", "temperature": 0.5, "max_tokens": 1200},
-                "humorous": {"instruction": "用风趣幽默的口吻点评这批文章，角度要清奇。", "constraint": "不要过于刻薄或低俗，总字数不超过300字", "temperature": 0.7, "max_tokens": 1000},
+                "concise": {"instruction": "从这些文章中挑选最值得看的 {pick} 篇，每篇用一句话概括核心内容，按「1. 」「2. 」编号逐行输出，不要合并成一段。\n正好输出 {pick} 行。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.3, "max_tokens": 1200},
+                "normal": {"instruction": "生成一份标准简报，列出每篇文章的标题、来源和核心要点。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.4, "max_tokens": 800},
+                "detailed": {"instruction": "做深度解读，分析每篇文章的背景、关键洞察和延伸思考。", "constraint": "每条解读不少于50字，总字数不超过{char_limit}字", "temperature": 0.5, "max_tokens": 1200},
+                "humorous": {"instruction": "用风趣幽默的口吻点评这批文章，角度要清奇。", "constraint": "不要过于刻薄或低俗，总字数不超过{char_limit}字", "temperature": 0.7, "max_tokens": 1000},
             },
         },
         "en": {
@@ -387,10 +434,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• Use plain text only, no Markdown"
             ),
             "styles": {
-                "concise": {"instruction": "Summarize each article in one sentence for a minimal scan.", "constraint": "Keep under 150 words total", "temperature": 0.3, "max_tokens": 600},
-                "normal": {"instruction": "Generate a standard briefing with title, source, and key point for each article.", "constraint": "Keep under 300 words total", "temperature": 0.4, "max_tokens": 800},
-                "detailed": {"instruction": "Do a deep dive on each article: background, key insight, and implication.", "constraint": "Each entry minimum 3 sentences, keep under 600 words", "temperature": 0.5, "max_tokens": 1200},
-                "humorous": {"instruction": "Write a witty commentary on these articles.", "constraint": "Not too harsh or vulgar, keep under 300 words", "temperature": 0.7, "max_tokens": 1000},
+                "concise": {"instruction": "Pick the {pick} most notable articles and summarize each in one sentence, numbered as 1. 2. 3. on separate lines, do not merge them into one paragraph.\nOutput exactly {pick} lines.", "constraint": "Keep under {char_limit} words total", "temperature": 0.3, "max_tokens": 1200},
+                "normal": {"instruction": "Generate a standard briefing with title, source, and key point for each article.", "constraint": "Keep under {char_limit} words total", "temperature": 0.4, "max_tokens": 800},
+                "detailed": {"instruction": "Do a deep dive on each article: background, key insight, and implication.", "constraint": "Each entry minimum 3 sentences, keep under {char_limit} words", "temperature": 0.5, "max_tokens": 1200},
+                "humorous": {"instruction": "Write a witty commentary on these articles.", "constraint": "Not too harsh or vulgar, keep under {char_limit} words", "temperature": 0.7, "max_tokens": 1000},
             },
         },
     },
@@ -406,10 +453,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• 使用纯文本格式，不要Markdown标记语法"
             ),
             "styles": {
-                "concise": {"instruction": "每用一句话概括每条动态的核心内容。", "constraint": "总字数不超过100字", "temperature": 0.3, "max_tokens": 1000},
-                "normal": {"instruction": "按来源频道分类汇总这些动态。", "constraint": "总字数不超过400字", "temperature": 0.4, "max_tokens": 800},
-                "detailed": {"instruction": "分析各频道活跃度和内容主题分布。", "constraint": "总字数不超过600字", "temperature": 0.5, "max_tokens": 1200},
-                "humorous": {"instruction": "挑最有意思的动态用幽默口吻点评。", "constraint": "不要过于刻薄或低俗，总字数不超过300字", "temperature": 0.7, "max_tokens": 800},
+                "concise": {"instruction": "从这些动态中挑选最值得关注的 {pick} 条，每条用一句话概括核心内容，按「1. 」「2. 」编号逐行输出，不要合并成一段。\n正好输出 {pick} 行。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.3, "max_tokens": 1000},
+                "normal": {"instruction": "按来源频道分类汇总这些动态。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.4, "max_tokens": 800},
+                "detailed": {"instruction": "分析各频道活跃度和内容主题分布。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.5, "max_tokens": 1200},
+                "humorous": {"instruction": "挑最有意思的动态用幽默口吻点评。", "constraint": "不要过于刻薄或低俗，总字数不超过{char_limit}字", "temperature": 0.7, "max_tokens": 800},
             },
         },
         "en": {
@@ -423,10 +470,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• Use plain text only, no Markdown"
             ),
             "styles": {
-                "concise": {"instruction": "Summarize each post in one sentence.", "constraint": "Keep under 100 words", "temperature": 0.3, "max_tokens": 1000},
-                "normal": {"instruction": "Group posts by channel and summarize.", "constraint": "Keep under 400 words", "temperature": 0.4, "max_tokens": 800},
-                "detailed": {"instruction": "Analyze activity distribution and content themes across channels.", "constraint": "Keep under 600 words", "temperature": 0.5, "max_tokens": 1200},
-                "humorous": {"instruction": "Pick the most interesting posts and add witty commentary.", "constraint": "Not too harsh or vulgar, keep under 300 words", "temperature": 0.7, "max_tokens": 800},
+                "concise": {"instruction": "Pick the {pick} most notable posts and summarize each in one sentence, numbered as 1. 2. 3. on separate lines, do not merge them into one paragraph.\nOutput exactly {pick} lines.", "constraint": "Keep under {char_limit} words", "temperature": 0.3, "max_tokens": 1000},
+                "normal": {"instruction": "Group posts by channel and summarize.", "constraint": "Keep under {char_limit} words", "temperature": 0.4, "max_tokens": 800},
+                "detailed": {"instruction": "Analyze activity distribution and content themes across channels.", "constraint": "Keep under {char_limit} words", "temperature": 0.5, "max_tokens": 1200},
+                "humorous": {"instruction": "Pick the most interesting posts and add witty commentary.", "constraint": "Not too harsh or vulgar, keep under {char_limit} words", "temperature": 0.7, "max_tokens": 800},
             },
         },
     },
@@ -442,10 +489,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• 使用纯文本格式，不要Markdown标记语法"
             ),
             "styles": {
-                "concise": {"instruction": "一句话概括通知概况，列出标题。", "constraint": "总字数不超过80字", "temperature": 0.3, "max_tokens": 400},
-                "normal": {"instruction": "按来源分类汇总。", "constraint": "总字数不超过200字", "temperature": 0.4, "max_tokens": 600},
-                "detailed": {"instruction": "分析通知类型分布和紧急程度。", "constraint": "总字数不超过400字", "temperature": 0.5, "max_tokens": 800},
-                "humorous": {"instruction": "用幽默的方式点评这些通知。", "constraint": "总字数不超过200字", "temperature": 0.7, "max_tokens": 600},
+                "concise": {"instruction": "从这些通知中挑选最值得关注的 {pick} 条，每条用一句话概括核心内容，按「1. 」「2. 」编号逐行输出，不要合并成一段。\n正好输出 {pick} 行。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.3, "max_tokens": 1200},
+                "normal": {"instruction": "按来源分类汇总。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.4, "max_tokens": 600},
+                "detailed": {"instruction": "分析通知类型分布和紧急程度。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "用幽默的方式点评这些通知。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.7, "max_tokens": 600},
             },
         },
         "en": {
@@ -459,10 +506,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• Use plain text only, no Markdown"
             ),
             "styles": {
-                "concise": {"instruction": "One-sentence overview plus title list.", "constraint": "Keep under 80 words", "temperature": 0.3, "max_tokens": 400},
-                "normal": {"instruction": "Group by source/app.", "constraint": "Keep under 200 words", "temperature": 0.4, "max_tokens": 600},
-                "detailed": {"instruction": "Analyze notification types and urgency distribution.", "constraint": "Keep under 400 words", "temperature": 0.5, "max_tokens": 800},
-                "humorous": {"instruction": "Add humorous commentary to these notifications.", "constraint": "Keep under 200 words", "temperature": 0.7, "max_tokens": 600},
+                "concise": {"instruction": "Pick the {pick} most notable notifications and summarize each in one sentence, numbered as 1. 2. 3. on separate lines.\nOutput exactly {pick} lines.", "constraint": "Keep under {char_limit} words", "temperature": 0.3, "max_tokens": 1200},
+                "normal": {"instruction": "Group by source/app.", "constraint": "Keep under {char_limit} words", "temperature": 0.4, "max_tokens": 600},
+                "detailed": {"instruction": "Analyze notification types and urgency distribution.", "constraint": "Keep under {char_limit} words", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "Add humorous commentary to these notifications.", "constraint": "Keep under {char_limit} words", "temperature": 0.7, "max_tokens": 600},
             },
         },
     },
@@ -478,10 +525,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• 使用纯文本格式，不要Markdown标记语法"
             ),
             "styles": {
-                "concise": {"instruction": "用一句话介绍这期音频内容。", "constraint": "总字数不超过50字", "temperature": 0.3, "max_tokens": 300},
-                "normal": {"instruction": "写一段推荐语，说明这期内容讲什么、为什么值得听。", "constraint": "总字数不超过150字", "temperature": 0.4, "max_tokens": 500},
-                "detailed": {"instruction": "详细说明内容要点，列出精彩看点和推荐理由。", "constraint": "总字数不超过300字", "temperature": 0.5, "max_tokens": 800},
-                "humorous": {"instruction": "用风趣的语言推荐，一句推荐加一句吐槽。", "constraint": "总字数不超过100字", "temperature": 0.7, "max_tokens": 500},
+                "concise": {"instruction": "用一句话介绍这期音频内容。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.3, "max_tokens": 800},
+                "normal": {"instruction": "写一段推荐语，说明这期内容讲什么、为什么值得听。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.4, "max_tokens": 500},
+                "detailed": {"instruction": "详细说明内容要点，列出精彩看点和推荐理由。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "用风趣的语言推荐，一句推荐加一句吐槽。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.7, "max_tokens": 500},
             },
         },
         "en": {
@@ -495,10 +542,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• Use plain text only, no Markdown"
             ),
             "styles": {
-                "concise": {"instruction": "Introduce this audio in one sentence.", "constraint": "Keep under 50 words", "temperature": 0.3, "max_tokens": 300},
-                "normal": {"instruction": "Write a recommendation explaining what it's about and why it's worth listening to.", "constraint": "Keep under 150 words", "temperature": 0.4, "max_tokens": 500},
-                "detailed": {"instruction": "Detail key points, highlights, and reasons to listen.", "constraint": "Keep under 300 words", "temperature": 0.5, "max_tokens": 800},
-                "humorous": {"instruction": "Recommend with humor: one recommendation plus one witty remark.", "constraint": "Keep under 100 words", "temperature": 0.7, "max_tokens": 500},
+                "concise": {"instruction": "Introduce this audio in one sentence.", "constraint": "Keep under {char_limit} words", "temperature": 0.3, "max_tokens": 800},
+                "normal": {"instruction": "Write a recommendation explaining what it's about and why it's worth listening to.", "constraint": "Keep under {char_limit} words", "temperature": 0.4, "max_tokens": 500},
+                "detailed": {"instruction": "Detail key points, highlights, and reasons to listen.", "constraint": "Keep under {char_limit} words", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "Recommend with humor: one recommendation plus one witty remark.", "constraint": "Keep under {char_limit} words", "temperature": 0.7, "max_tokens": 500},
             },
         },
     },
@@ -514,10 +561,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• 使用纯文本格式，不要Markdown标记语法"
             ),
             "styles": {
-                "concise": {"instruction": "生成一句话概览。", "constraint": "总字数不超过80字", "temperature": 0.3, "max_tokens": 400},
-                "normal": {"instruction": "生成一份简报，汇总主要内容。", "constraint": "总字数不超过200字", "temperature": 0.4, "max_tokens": 600},
-                "detailed": {"instruction": "生成详细解读，分析内容趋势。", "constraint": "总字数不超过400字", "temperature": 0.5, "max_tokens": 800},
-                "humorous": {"instruction": "用幽默方式点评这些内容。", "constraint": "总字数不超过200字", "temperature": 0.7, "max_tokens": 600},
+                "concise": {"instruction": "从这些内容中挑选最值得看的 {pick} 条，每条用一句话概括核心内容，按「1. 」「2. 」编号逐行输出，不要合并成一段。\n正好输出 {pick} 行。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.3, "max_tokens": 1000},
+                "normal": {"instruction": "生成一份简报，汇总主要内容。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.4, "max_tokens": 600},
+                "detailed": {"instruction": "生成详细解读，分析内容趋势。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "用幽默方式点评这些内容。", "constraint": "总字数不超过{char_limit}字", "temperature": 0.7, "max_tokens": 600},
             },
         },
         "en": {
@@ -531,10 +578,10 @@ FOLO_STYLE_PARAMS: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "• Use plain text only, no Markdown"
             ),
             "styles": {
-                "concise": {"instruction": "Generate a one-line overview.", "constraint": "Keep under 80 words", "temperature": 0.3, "max_tokens": 400},
-                "normal": {"instruction": "Generate a briefing summarizing the main content.", "constraint": "Keep under 200 words", "temperature": 0.4, "max_tokens": 600},
-                "detailed": {"instruction": "Generate a detailed breakdown with trend analysis.", "constraint": "Keep under 400 words", "temperature": 0.5, "max_tokens": 800},
-                "humorous": {"instruction": "Add humorous commentary to these items.", "constraint": "Keep under 200 words", "temperature": 0.7, "max_tokens": 600},
+                "concise": {"instruction": "Pick the {pick} most notable items and summarize each in one sentence, numbered as 1. 2. 3. on separate lines.\nOutput exactly {pick} lines.", "constraint": "Keep under {char_limit} words", "temperature": 0.3, "max_tokens": 1000},
+                "normal": {"instruction": "Generate a briefing summarizing the main content.", "constraint": "Keep under {char_limit} words", "temperature": 0.4, "max_tokens": 600},
+                "detailed": {"instruction": "Generate a detailed breakdown with trend analysis.", "constraint": "Keep under {char_limit} words", "temperature": 0.5, "max_tokens": 800},
+                "humorous": {"instruction": "Add humorous commentary to these items.", "constraint": "Keep under {char_limit} words", "temperature": 0.7, "max_tokens": 600},
             },
         },
     },
@@ -632,7 +679,7 @@ class AIService:
                 f"你是一个智能订阅助手。用户完成了以下操作，请生成一句简短的确认回复:\n"
                 f"事件: {event_type}\n"
                 f"数据: {json.dumps(data, ensure_ascii=False)[:200]}\n"
-                f"回复要求：一句话，自然友好，不超过30字。"
+                f"回复要求：一句话，自然友好，不超过{char_limit}字。"
             )
             result = await self.call_openai_api(prompt, max_tokens=100, temperature=0.5)
             content = (result.get("content") or "").strip()
@@ -691,26 +738,18 @@ class AIService:
                         # 提供更多内容给AI，让其能准确分类
                         items_text += f"\n   {content[:300]}"
                     items_text += "\n"
+            elif is_folo:
+                items_text = _build_folo_items_text(items)
             else:
                 for i, item in enumerate(items):
                     title = item.get("title", "")
                     summary = item.get("summary", "")
-                    if is_folo:
-                        author = item.get("author", "")
-                        feed_title = item.get("feed_title", "")
-                        source_info = feed_title or author
-                        items_text += f"{i+1}. {title}"
-                        if source_info:
-                            items_text += f" ({source_info})"
-                        if summary:
-                            items_text += f"\n   {summary[:200]}"
-                    else:
-                        hot = item.get("hot", "")
-                        items_text += f"{i+1}. {title}"
-                        if hot:
-                            items_text += f" [{hot}]"
-                        if summary:
-                            items_text += f"\n   {summary[:120]}"
+                    hot = item.get("hot", "")
+                    items_text += f"{i+1}. {title}"
+                    if hot:
+                        items_text += f" [{hot}]"
+                    if summary:
+                        items_text += f"\n   {summary[:120]}"
                     items_text += "\n"
 
             if language == "en":
@@ -762,9 +801,11 @@ class AIService:
                         view_params = FOLO_STYLE_PARAMS.get(folo_view_category, FOLO_STYLE_PARAMS["default"])
                         lang_config = view_params[lang_key]
                         style_params = lang_config["styles"].get(ai_style, lang_config["styles"]["normal"])
+                        limits = _folo_style_limits(total_items)
+                        style_name = ai_style if ai_style in limits else "normal"
                         prompt = lang_config["base_prompt"].format(
-                            style_instruction=style_params["instruction"],
-                            style_constraint=style_params["constraint"],
+                            style_instruction=style_params["instruction"].format(pick=limits["pick"]),
+                            style_constraint=style_params["constraint"].format(char_limit=limits[style_name]),
                             data_str=data_str,
                         )
                         temperature = ai_temperature if ai_temperature is not None else style_params["temperature"]
@@ -878,13 +919,22 @@ class AIService:
             if presence_penalty is not None:
                 kwargs["presence_penalty"] = presence_penalty
 
+            # 关闭思考时走 Ollama 原生接口：reasoning 模型(qwen3.5)在 /v1/chat/completions
+            # 会把 token 全耗在 reasoning 上导致 content 为空，原生接口 think=false 可秒回
+            if not settings.OLLAMA_THINK:
+                native = await self._call_ollama_generate(
+                    prompt, max_tokens, temperature=temperature, model=model, top_p=top_p)
+                if native.get("success"):
+                    return native
+
             response = await client.chat.completions.create(**kwargs)
 
             content = (response.choices[0].message.content or "").strip()
             if not content:
                 # For reasoning models (like qwen3.5 via Ollama) that output thinking in
                 # reasoning field and leave content empty, skip extraction and use generate API
-                fallback = await self._call_ollama_generate(prompt, max_tokens)
+                fallback = await self._call_ollama_generate(
+                    prompt, max_tokens, temperature=temperature, model=model, top_p=top_p)
                 if fallback.get("success"):
                     return fallback
 
@@ -901,7 +951,10 @@ class AIService:
             logger.error(f"调用OpenAI API失败: {e}")
             return {"success": False, "error": f"调用OpenAI API失败: {str(e)}"}
 
-    async def _call_ollama_generate(self, prompt: str, max_tokens: Optional[int] = None) -> Dict[str, Any]:
+    async def _call_ollama_generate(self, prompt: str, max_tokens: Optional[int] = None,
+                                    temperature: Optional[float] = None,
+                                    model: Optional[str] = None,
+                                    top_p: Optional[float] = None) -> Dict[str, Any]:
         try:
             import urllib.request
             base = settings.OPENAI_BASE_URL.rstrip("/")
@@ -910,15 +963,21 @@ class AIService:
             elif base.endswith("/v1/"):
                 base = base[:-4]
             ollama_url = f"{base}/api/generate"
-            payload = json.dumps({
-                "model": settings.OPENAI_MODEL,
+            options = {
+                "num_predict": max_tokens or settings.OPENAI_MAX_TOKENS,
+                "temperature": temperature if temperature is not None else settings.OPENAI_TEMPERATURE,
+            }
+            if top_p is not None:
+                options["top_p"] = top_p
+            payload_data = {
+                "model": model or settings.OPENAI_MODEL,
                 "prompt": prompt,
                 "stream": False,
-                "options": {
-                    "num_predict": max_tokens or settings.OPENAI_MAX_TOKENS,
-                    "temperature": settings.OPENAI_TEMPERATURE,
-                },
-            }).encode()
+                "options": options,
+            }
+            if not settings.OLLAMA_THINK:
+                payload_data["think"] = False
+            payload = json.dumps(payload_data).encode()
             req = urllib.request.Request(ollama_url, data=payload, headers={"Content-Type": "application/json"})
             resp = await asyncio.get_event_loop().run_in_executor(
                 None, lambda: urllib.request.urlopen(req, timeout=120)
