@@ -153,7 +153,7 @@ python3 -m pytest tests/test_subscriptions.py -v # subscription CRUD tests
 - **Telegram integration**: Polling service (`TelegramPolling`) handles:
   - Inline button callbacks: `change_style`, `show_images`, `unread`, pagination
   - Slash commands: `/subscribe` (5-step interactive flow), `/list`, `/status`, `/help`
-  - `/subscribe` type map (1-7): `1=news, 2=folo, 3=lingowhale, 4=weather, 5=stock, 6=reminder, 7=custom`
+  - `/subscribe` type map (数字快捷 1-7 + 全名）：`1=news, 2=folo, 3=weather, 4=stock, 5=reminder, 6=custom, 7=rss`；`lingowhale` 经 news→source=lingowhale_daily 或独立别名进入
   - `ask_lingowhale_limit` step (after notification method, before create) — input 0-30 where 0=all history
   - `_create_subscription` injects default `config = {"lingowhale_limit": N, "include_detail": True}` for lingowhale
   - `TYPE_DISPLAY` class constant for /list + /status friendly names (English types stay raw for API traceability; `lingowhale → 语鲸日报`)

@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 from typing import Any, Dict, List, Optional
@@ -10,7 +11,7 @@ from app.core.redis_client import redis_client, ttl_until_midnight
 from app.services.ai_service import AIService
 from app.services.notification_service import NotificationService
 from app.services.rag_service import rag_service
-from app.services.content_fetcher import ContentFetcher, mark_folo_unread
+from app.services.content_fetcher import ContentFetcher, mark_folo_unread, fetch_rss_feed, resolve_rss_feed_url
 from app.services.notification_service import _build_folo_message_text
 from app.services.subscription_service import SubscriptionService
 
@@ -723,6 +724,7 @@ class TelegramPolling:
             "/rag":      self._cmd_rag,
             "/health":   self._cmd_health,
             "/subscribe": self._cmd_subscribe,
+            "/addrss":    self._cmd_add_rss,
         }
         handler = handlers.get(cmd)
         if handler:
@@ -759,6 +761,7 @@ class TelegramPolling:
                 {"command": "history",  "description": "最近推送记录"},
                 {"command": "rag",      "description": "查询历史  /rag <问题>"},
                 {"command": "subscribe","description": "创建订阅  /subscribe <名称>"},
+                {"command": "addrss",   "description": "快捷加RSS  /addrss <链接> [名称] [条数]"},
                 {"command": "help",     "description": "所有命令说明"},
             ]
             url = f"https://api.telegram.org/bot{self.bot_token}/setMyCommands"
@@ -804,6 +807,7 @@ class TelegramPolling:
             "/rag &lt;\u95ee\u9898&gt; \u2014 \u67e5\u8be2\u5386\u53f2\u5185\u5bb9",
             "/health \u2014 \u670d\u52a1\u72b6\u6001",
             "/subscribe &lt;\u540d\u79f0&gt; \u2014 \u521b\u5efa\u8ba2\u9605",
+            "/addrss &lt;\u94fe\u63a5&gt; [\u540d\u79f0] [\u6761\u6570] \u2014 \u5feb\u6377\u52a0 RSS \u8ba2\u9605",
             "/help \u2014 \u6b64\u5e2e\u52a9",
         ]
         await self._send_text(chat_id, "\n".join(lines))
@@ -817,6 +821,7 @@ class TelegramPolling:
         "reminder": "reminder",
         "monitoring": "monitoring",
         "data_sync": "data_sync",
+        "rss": "RSS订阅",
         "custom": "custom",
     }
 
@@ -1006,6 +1011,59 @@ class TelegramPolling:
         ]
         await self._send_text(chat_id, "\n".join(lines))
 
+    async def _cmd_add_rss(self, chat_id: int, args: list):
+        """快捷创建 RSS 订阅：/addrss <Feed链接> [名称] [条数]"""
+        if not args:
+            await self._send_text(chat_id,
+                "用法：/addrss &lt;Feed链接&gt; [名称] [条数]\n"
+                "• Feed链接：完整 URL，或 RSSHub 路由路径（自动拼服务器 RSSHUB_BASE_URL）\n"
+                "• 名称：可选，默认用 feed 标题\n"
+                "• 条数：可选 1-50，默认 10\n"
+                "示例：/addrss https://rsshub.002724.xyz:16666/v2ex/topics/latest V2EX 5")
+            return
+        raw = args[0].strip()
+        rest = args[1:]
+        limit = 10
+        if rest and rest[-1].isdigit():
+            n = int(rest[-1])
+            if 1 <= n <= 50:
+                limit = n
+                rest = rest[:-1]
+        name = " ".join(rest).strip()
+        if raw.startswith(("http://", "https://")):
+            feed_url = raw
+        else:
+            feed_url = f"{settings.RSSHUB_BASE_URL.rstrip('/')}/{raw.lstrip('/')}"
+        await self._send_text(chat_id, f"正在校验 Feed：{html.escape(feed_url[:80], quote=False)}…")
+        check = await fetch_rss_feed(feed_url, limit=3)
+        if not check.get("success"):
+            await self._send_text(chat_id,
+                f"Feed 校验失败，不创建：{html.escape(str(check.get('error', ''))[:150], quote=False)}")
+            return
+        if not name:
+            name = check.get("feed_title") or feed_url
+        body = {
+            "name": name[:100],
+            "type": "rss",
+            "config": {"feed_url": feed_url, "rss_limit": limit},
+            "notification_method": "telegram",
+            "ai_style": "normal",
+        }
+        data = await self._call_api("POST", "/api/v1/subscriptions/", body)
+        if "detail" in data:
+            await self._send_text(chat_id, f"创建失败: {html.escape(str(data['detail'])[:150], quote=False)}")
+            return
+        sid = data.get("id", "")
+        await self._call_api("POST", f"/api/v1/subscriptions/{sid}/trigger")
+        await self._send_text(chat_id,
+            "✅ <b>RSS订阅已创建并触发首次抓取</b>\n\n"
+            f"名称: {html.escape(name[:100], quote=False)}\n"
+            f"Feed: {html.escape(feed_url[:120], quote=False)}\n"
+            f"每轮: {limit} 条\n"
+            f"ID: <code>{sid}</code>\n\n"
+            f"/trigger {sid} 手动再抓\n"
+            "/list 查看列表")
+
     async def _cmd_subscribe(self, chat_id: int, args: list):
         """启动交互式创建订阅（一步步问参数）"""
         self._subscribe_sessions[chat_id] = {"step": "ask_name", "data": {}}
@@ -1028,17 +1086,18 @@ class TelegramPolling:
                 "\u8bf7\u8f93\u5165\u8ba2\u9605\u7c7b\u578b\uff1a\n"
                 "news  (\u65b0\u95fb\u8ba2\u9605\uff0c\u9ed8\u8ba4\u77e5\u4e4e\u70ed\u699c)\n"
                 "folo  (Folo RSS \u65f6\u95f4\u7ebf)\n"
+                "rss  (通用 RSS 订阅，RSSHub / 任意源)\n"
                 "weather  (\u5929\u6c14)\n"
                 "stock  (\u80a1\u7968)\n"
                 "reminder  (\u63d0\u9192)\n"
                 "custom  (\u81ea\u5b9a\u4e49)\n\n"
-                "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-6")
+                "\u56de\u590d\u4e00\u4e2a\u7c7b\u578b\u540d\u79f0\uff0c\u6216\u76f4\u63a5\u56de\u590d 1-7")
 
         elif step == "ask_type":
-            type_map = {"1": "news", "2": "folo", "3": "weather", "4": "stock", "5": "reminder", "6": "custom"}
+            type_map = {"1": "news", "2": "folo", "3": "weather", "4": "stock", "5": "reminder", "6": "custom", "7": "rss"}
             t = type_map.get(text.strip(), text.strip().lower())
-            if t not in ("news", "folo", "weather", "stock", "reminder", "custom"):
-                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / folo / weather / stock / reminder / custom")
+            if t not in ("news", "folo", "weather", "stock", "reminder", "custom", "rss"):
+                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / folo / weather / stock / reminder / custom / rss")
                 return
             session["data"]["type"] = t
             if t == "reminder":
@@ -1114,6 +1173,16 @@ class TelegramPolling:
                     "<b>\u521b\u5efa\u63d0\u9192\u8ba2\u9605</b> \u2014 \u6b65\u9aa4 5/6\n\n"
                     "\u8bf7\u8f93\u5165\u63d0\u9192\u5185\u5bb9\uff1a\n"
                     "\u4f8b\u5982\uff1a\u4e0b\u73ed\u53d6\u5feb\u9012\u3001\u660e\u5929\u5f00\u4f1a\u5e26\u7b14\u8bb0\u672c")
+                return
+
+            if session["data"].get("type") == "rss":
+                session["step"] = "ask_rss_feed"
+                await self._send_text(chat_id,
+                    "<b>创建 RSS 订阅</b>\n\n"
+                    "请输入 Feed 地址（二选一）：\n"
+                    "• 完整 URL，如 https://rsshub.002724.xyz:16666/v2ex/topics/latest\n"
+                    "• RSSHub 路由路径，如 v2ex/topics/latest（自动拼接服务器 RSSHUB_BASE_URL）\n"
+                    "• 任意 RSS/Atom 地址均可")
                 return
 
             if session["data"].get("type") == "folo":
@@ -1269,6 +1338,39 @@ class TelegramPolling:
             session["data"]["lingowhale_limit"] = n
             await self._ask_schedule(chat_id, session)
 
+        elif step == "ask_rss_feed":
+            raw = text.strip()
+            if not raw:
+                await self._send_text(chat_id, "地址不能为空，请重新输入 Feed 地址")
+                return
+            if raw.startswith(("http://", "https://")):
+                session["data"]["rss_feed_url"] = raw
+            else:
+                session["data"]["rsshub_route"] = raw.lstrip("/")
+            session["step"] = "ask_rss_limit"
+            await self._send_text(chat_id,
+                "<b>创建 RSS 订阅</b>\n\n"
+                "每轮最多推送多少条新内容？\n"
+                "10 — 10 条（默认）\n"
+                "5 — 5 条\n"
+                "20 — 20 条\n"
+                "跳过 — 使用默认值\n\n"
+                "回复数字 1-50，或回复 跳过")
+
+        elif step == "ask_rss_limit":
+            raw = text.strip()
+            if raw.lower() not in ("跳过", "skip", "默认"):
+                try:
+                    n = int(raw)
+                except ValueError:
+                    await self._send_text(chat_id, "无效数字，请回复 1-50 之间的整数，或回复 跳过")
+                    return
+                if n < 1 or n > 50:
+                    await self._send_text(chat_id, "范围超出 1-50，请重新输入")
+                    return
+                session["data"]["rss_limit"] = n
+            await self._ask_schedule(chat_id, session)
+
         elif step == "ask_schedule":
             choice = text.strip()
             if choice == "1":
@@ -1337,6 +1439,12 @@ class TelegramPolling:
             body["config"]["folo_token"] = session["data"]["folo_token"]
         if session["data"].get("folo_limit") is not None:
             body["config"]["folo_limit"] = session["data"]["folo_limit"]
+        if session["data"].get("rss_feed_url"):
+            body["config"]["feed_url"] = session["data"]["rss_feed_url"]
+        if session["data"].get("rsshub_route"):
+            body["config"]["rsshub_route"] = session["data"]["rsshub_route"]
+        if session["data"].get("rss_limit") is not None:
+            body["config"]["rss_limit"] = session["data"]["rss_limit"]
         del self._subscribe_sessions[chat_id]
         data = await self._call_api("POST", "/api/v1/subscriptions/", body)
         if "detail" in data:
@@ -1354,6 +1462,8 @@ class TelegramPolling:
                 lines.append(f"\u63d0\u9192: {session['data']['reminder_message']}")
             if session["data"].get("folo_view"):
                 lines.append(f"\u5185\u5bb9\u7c7b\u578b: {session['data']['folo_view']}")
+            if session["data"].get("rss_feed_url") or session["data"].get("rsshub_route"):
+                lines.append("Feed: " + (session["data"].get("rss_feed_url") or session["data"].get("rsshub_route")))
             if session["data"].get("lingowhale_limit") is not None:
                 lines.append(f"\u6bcf\u6b21\u671f\u6570: {session['data']['lingowhale_limit']}")
             if body.get("cron_expression"):
