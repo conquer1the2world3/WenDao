@@ -31,7 +31,7 @@
 - **重试机制**：失败自动重试（可配置最大重试次数），重试超限后标记失败
 
 ### 内容处理
-- **数据源**：知乎热榜 + Folo RSS 时间线 + Folo 音频播客 + 语鲸每日日报
+- **数据源**：知乎热榜 + Folo RSS 时间线 + Folo 音频播客 + 语鲸每日日报 + 通用 RSS（自部署 RSSHub / 任意源）
 - **AI 摘要生成**：集成 Ollama（OpenAI 兼容 API），支持 8 种风格预设：
   - 中文：极简 / 标准 / 详细 / 幽默
   - 英文：Concise / Normal / Detailed / Humorous
@@ -559,6 +559,7 @@ curl -X POST "http://localhost:8000/api/v1/rag/query" \
 | `custom` | 自定义订阅 | 接口预留 |
 | `folo` | Folo RSS 时间线订阅（支持文章/社交/通知/音频播客视图） | 已实现 |
 | `lingowhale` | 语鲸 (lingowhale.com) 每日专属日报 | 已实现 |
+| `rss` | 通用 RSS 订阅（自部署 RSSHub / 任意 RSS/Atom 源，轮询去重只推新内容） | 已实现 |
 
 ## 开发指南
 
