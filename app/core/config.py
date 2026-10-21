@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     LINGOWHALE_GUEST_ID: str = ""
     LINGOWHALE_TRACE_ID: str = ""
 
+    # RSS 数据源配置（自部署 RSSHub + 任意 RSS/Atom 源）
+    RSSHUB_BASE_URL: str = "https://rsshub.002724.xyz:16666"
+    RSS_DEFAULT_LIMIT: int = 10
+
     # Whisper (faster-whisper) 音频转录配置
     WHISPER_MODEL_SIZE: str = "large-v3"   # tiny/base/small/medium/large-v3
     WHISPER_DEVICE: str = "cuda"           # cpu or cuda (RTX 5060 Ti 16GB)

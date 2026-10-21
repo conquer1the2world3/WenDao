@@ -202,7 +202,7 @@ class RedisClient:
         """保存订阅完整数据到Redis"""
         try:
             key = f"subscription:{subscription_id}:data"
-            await self.redis.set(key, json.dumps(data), ex=86400 * 30)
+            await self.redis.set(key, json.dumps(data))
             await self.redis.sadd("subscription:ids", subscription_id)
             return True
         except Exception as e:

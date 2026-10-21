@@ -24,6 +24,9 @@ psutil==5.9.6
 # 定时任务解析
 croniter==6.0.0
 
+# RSS/Atom 解析
+feedparser==6.0.11
+
 # 开发工具
 python-dotenv==1.0.0
 pytest==7.4.3
