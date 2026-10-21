@@ -33,3 +33,6 @@ dump.rdb
 
 # OpenCode workspace state
 .omo/
+
+# 本地 GitHub Actions runner（含 .credentials 密钥，禁止提交）
+actions-runner/
