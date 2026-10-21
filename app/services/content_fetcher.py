@@ -68,7 +68,7 @@ class ContentFetcher:
                 "Referer": "https://www.zhihu.com/hot",
             }
             async with _create_session() as session:
-                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15), proxy=settings.PROXY_URL) as resp:
                     if resp.status != 200:
                         text = await resp.text()
                         logger.error(f"知乎API返回非200状态: {resp.status}, {text[:200]}")
@@ -195,7 +195,7 @@ class ContentFetcher:
         payload["read"] = False
 
         async with _create_session() as session:
-            async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+            async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30), proxy=settings.PROXY_URL) as resp:
                 if resp.status != 200:
                     text = await resp.text()
                     logger.error(f"Folo API 返回非200状态: {resp.status}, {text[:200]}")
@@ -289,7 +289,7 @@ async def mark_folo_read(entry_ids: list, token: Optional[str] = None) -> bool:
         }
         async with _create_session() as session:
             async with session.post(url, json={"entryIds": entry_ids}, headers=headers,
-                                    timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                                    timeout=aiohttp.ClientTimeout(total=15), proxy=settings.PROXY_URL) as resp:
                 if resp.status == 200:
                     logger.info(f"Folo 标记已读成功: {len(entry_ids)} 条")
                     return True
@@ -329,6 +329,7 @@ async def mark_folo_unread(entry_ids: list, token: Optional[str] = None) -> int:
                     json={"entryId": entry_id},
                     headers=headers,
                     timeout=aiohttp.ClientTimeout(total=15),
+                    proxy=settings.PROXY_URL,
                 ) as resp:
                     if resp.status == 200:
                         return True
@@ -566,7 +567,7 @@ async def fetch_lingowhale_daily(user_id: Optional[str] = None,
 
         async with _create_session() as session:
             async with session.post(url, json=payload, headers=headers,
-                                    timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                                    timeout=aiohttp.ClientTimeout(total=20), proxy=settings.PROXY_URL) as resp:
                 text = await resp.text()
                 if resp.status != 200:
                     logger.error(f"语鲸 API 返回非200状态: {resp.status}, {text[:200]}")
@@ -851,7 +852,7 @@ async def fetch_lingowhale_daily_detail(daily_id: str) -> Dict[str, Any]:
 
         async with _create_session() as session:
             async with session.post(url, json={"daily_id": daily_id}, headers=headers,
-                                    timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                                    timeout=aiohttp.ClientTimeout(total=20), proxy=settings.PROXY_URL) as resp:
                 text = await resp.text()
                 if resp.status != 200:
                     logger.error(f"语鲸 daily/get 非200: {resp.status}, {text[:200]}")
