@@ -4,14 +4,17 @@ import logging
 from typing import Dict, Any
 
 from app.core.redis_client import redis_client
+from app.core.config import settings
 from app.models.subscription import Subscription, SubscriptionStatus
 from app.services.content_fetcher import (
     ContentFetcher,
     fetch_lingowhale_daily,
     fetch_lingowhale_daily_all,
     fetch_lingowhale_daily_detail,
+    fetch_rss_feed,
     normalize_folo_view,
     render_lingowhale_categorized_text,
+    resolve_rss_feed_url,
 )
 from app.services.audio_transcription import AudioTranscriptionService, AudioTranscriptionError
 
@@ -100,6 +103,8 @@ class SubscriptionService:
                 result = await self._process_monitoring_subscription(subscription_data)
             elif subscription_type == "folo":
                 result = await self._process_folo_subscription(subscription_data)
+            elif subscription_type == "rss":
+                result = await self._process_rss_subscription(subscription_data)
             elif subscription_type == "lingowhale":
                 # 别名兼容：自动映射到 news + source=lingowhale_daily
                 subscription_data["type"] = "news"
@@ -286,6 +291,92 @@ class SubscriptionService:
             "success": False,
             "needs_notification": False,
             "error": result.get("error", "抓取失败"),
+        }
+
+    async def _process_rss_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """处理通用 RSS 订阅（自部署 RSSHub / 任意 RSS/Atom 源）。
+
+        config: feed_url（完整地址）或 rsshub_route（自动拼 RSSHUB_BASE_URL），
+        rss_limit（每轮最多条目，默认 settings.RSS_DEFAULT_LIMIT）。
+        轮询去重：Redis 记录已见条目 id，无新内容时 needs_notification=False。
+        """
+        subscription_id = data.get("id", "")
+        config = data.get("config", {})
+        feed_url = resolve_rss_feed_url(config)
+        if not feed_url:
+            return {
+                "success": False,
+                "needs_notification": False,
+                "error": "RSS 订阅缺少 feed 地址：请在 config 配置 feed_url（完整地址）或 rsshub_route（如 v2ex/topics/latest）",
+            }
+        try:
+            limit = int(config.get("rss_limit") or settings.RSS_DEFAULT_LIMIT)
+        except (ValueError, TypeError):
+            limit = settings.RSS_DEFAULT_LIMIT
+        limit = max(1, min(limit, 50))
+
+        result = await fetch_rss_feed(feed_url, limit=limit)
+        if not result.get("success"):
+            return {
+                "success": False,
+                "needs_notification": False,
+                "error": result.get("error", "RSS 抓取失败"),
+            }
+
+        items = result.get("items", [])
+        source_name = data.get("name") or result.get("feed_title") or "RSS 订阅"
+
+        # 去重：只保留本轮新条目（首轮全量推送作为初始回填）
+        seen_key = f"subscription:{subscription_id}:rss_seen"
+        seen_ids: set = set()
+        try:
+            cached = await redis_client.get_cache(seen_key)
+            if cached and cached.get("ids"):
+                seen_ids = set(cached["ids"])
+        except Exception as e:
+            logger.warning(f"RSS 去重缓存读取失败: {e}")
+        new_items = [it for it in items if it.get("id") and it["id"] not in seen_ids]
+        try:
+            fresh_ids = [it["id"] for it in items if it.get("id")]
+            merged = (fresh_ids + [i for i in seen_ids if i not in fresh_ids])[:200]
+            await redis_client.set_cache(seen_key, {"ids": merged}, 30 * 24 * 3600)
+        except Exception as e:
+            logger.warning(f"RSS 去重缓存写入失败: {e}")
+
+        if not new_items:
+            return {
+                "success": True,
+                "needs_notification": False,
+                "data": {
+                    "source": source_name,
+                    "total": 0,
+                    "items": [],
+                    "summary": "暂无新内容",
+                    "feed_url": feed_url,
+                },
+            }
+
+        display_list = []
+        for i, item in enumerate(new_items):
+            title = item.get("title", "") or "(无标题)"
+            if len(title) > 80:
+                title = title[:80] + "..."
+            author = item.get("author", "")
+            if author:
+                display_list.append(f"{i+1}. {title} ({author})")
+            else:
+                display_list.append(f"{i+1}. {title}")
+        return {
+            "success": True,
+            "needs_notification": True,
+            "data": {
+                "source": source_name,
+                "total": len(new_items),
+                "items": new_items,
+                "summary": "\n".join(display_list),
+                "feed_url": feed_url,
+                "feed_title": result.get("feed_title", ""),
+            },
         }
 
     async def _process_lingowhale_daily(self, data: Dict[str, Any]) -> Dict[str, Any]:

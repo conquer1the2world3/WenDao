@@ -942,3 +942,102 @@ def check_lingowhale_token_expiration() -> Dict[str, Any]:
         result["warning_message"] = "⚠️ 语鲸 Token 状态异常：\n" + "\n".join(f"• {w}" for w in warnings) + "\n\n请尽快更新，否则日报推送将失败。\n更新方式：浏览器登录 lingowhale.com → F12 → Network → 复制 access-token / auth-token / b-id"
     
     return result
+
+
+# ============ 通用 RSS 订阅（自部署 RSSHub / 任意 RSS/Atom 源） ============
+
+def resolve_rss_feed_url(config: Dict[str, Any]) -> Optional[str]:
+    """从订阅 config 解析完整 feed URL。
+
+    优先级：feed_url（完整地址，任意 RSS/Atom 或 RSSHub 路由全地址）>
+    rsshub_route（路由路径，自动拼 settings.RSSHUB_BASE_URL，如 v2ex/topics/latest）。
+    """
+    feed_url = (config.get("feed_url") or "").strip()
+    if feed_url:
+        return feed_url
+    route = (config.get("rsshub_route") or "").strip().lstrip("/")
+    if route:
+        return f"{settings.RSSHUB_BASE_URL.rstrip('/')}/{route}"
+    return None
+
+
+def _rss_entry_id(entry: dict) -> str:
+    """条目稳定标识：guid/id > link > title（用于轮询去重）"""
+    for key in ("id", "guid", "link"):
+        val = entry.get(key)
+        if val:
+            return str(val).strip()
+    return (entry.get("title") or "").strip()
+
+
+def _strip_html(text: str, max_len: int = 500) -> str:
+    """去 HTML 标签并截断（feed summary/description 经常是 HTML）"""
+    import re
+    s = re.sub(r"<[^>]+>", " ", text or "")
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > max_len:
+        s = s[:max_len] + "..."
+    return s
+
+
+def _parse_rss_xml(raw: bytes, limit: int) -> Dict[str, Any]:
+    """feedparser 解析（同步操作，调用方放到线程池执行）"""
+    import feedparser
+    parsed = feedparser.parse(raw)
+    feed_title = (parsed.feed.get("title") or "").strip()
+    items = []
+    for entry in parsed.entries[:limit]:
+        items.append({
+            "id": _rss_entry_id(entry),
+            "title": (entry.get("title") or "").strip(),
+            "link": (entry.get("link") or "").strip(),
+            "published": (entry.get("published") or entry.get("updated") or "").strip(),
+            "author": (entry.get("author") or "").strip(),
+            "summary": _strip_html(entry.get("summary") or entry.get("description") or ""),
+        })
+    return {
+        "feed_title": feed_title,
+        "items": items,
+        "bozo": bool(parsed.bozo),
+        "bozo_error": str(parsed.bozo_exception) if parsed.bozo else "",
+    }
+
+
+async def fetch_rss_feed(feed_url: str, limit: int = 10) -> Dict[str, Any]:
+    """抓取任意 RSS/Atom 源（含自部署 RSSHub 路由全地址）。
+
+    注意：RSSHub 直连不通，必须走代理（proxy=settings.PROXY_URL），与其他
+    外部 API 调用保持一致。
+    """
+    try:
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/120.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
+        }
+        async with _create_session() as session:
+            async with session.get(
+                feed_url, headers=headers,
+                timeout=aiohttp.ClientTimeout(total=25), proxy=settings.PROXY_URL,
+            ) as resp:
+                if resp.status != 200:
+                    text = await resp.text()
+                    logger.error(f"RSS 抓取返回非 200: {resp.status}, {text[:200]}")
+                    return {"success": False, "error": f"RSS 抓取失败: HTTP {resp.status}"}
+                raw = await resp.read()
+        parsed = await asyncio.to_thread(_parse_rss_xml, raw, limit)
+        if not parsed["items"] and parsed["bozo"]:
+            return {"success": False, "error": f"RSS 解析失败: {parsed['bozo_error'][:200]}"}
+        return {
+            "success": True,
+            "items": parsed["items"],
+            "count": len(parsed["items"]),
+            "source": "rss",
+            "feed_title": parsed["feed_title"],
+        }
+    except Exception as e:
+        logger.error(f"RSS 抓取异常 {feed_url[:80]}: {e}")
+        return {"success": False, "error": f"RSS 抓取异常: {str(e)[:200]}"}

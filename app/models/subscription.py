@@ -26,6 +26,7 @@ class SubscriptionType(str, Enum):
     MONITORING = "monitoring"       # 监控
     FOLO = "folo"                   # Folo RSS 订阅
     LINGOWHALE = "lingowhale"       # 语鲸 (lingowhale.com) 每日专属日报
+    RSS = "rss"                     # 通用 RSS 订阅（RSSHub / 任意 RSS/Atom 源）
 
 class NotificationMethod(str, Enum):
     """通知方式"""
