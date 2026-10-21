@@ -14,6 +14,9 @@ from app.services.content_fetcher import mark_folo_read
 
 logger = logging.getLogger(__name__)
 
+TELEGRAPH_CONTENT_LIMIT = 60 * 1024
+TELEGRAPH_NAV_RESERVE = 1024
+
 
 def _build_audio_message_text(source: str, ai_summary: str, telegraph_url: str) -> str:
     ai_summary = _strip_markdown(ai_summary)
@@ -368,6 +371,144 @@ class NotificationService:
             logger.warning(f"Telegram\u952e\u76d8\u7f16\u8f91\u5f02\u5e38: {e}")
             return {"success": False, "error": str(e)}
 
+    def _build_content_item_nodes(self, items: list, is_folo: bool,
+                                  summary_cap: Optional[int] = None,
+                                  start_index: int = 0) -> list:
+        nodes = []
+        max_items = min(len(items), 50)
+        for i, item in enumerate(items[:max_items]):
+            title = item.get("title", "")
+            hot = item.get("hot", "")
+            url = item.get("url", "")
+            summary = item.get("summary", "")
+            image = item.get("image", "")
+            author = item.get("author", "")
+            feed_title = item.get("feed_title", "")
+            nodes.append({
+                "tag": "h3",
+                "children": [f"{start_index + i + 1}. {title}"],
+            })
+            if is_folo:
+                if author or feed_title:
+                    source_parts = [p for p in (author, feed_title) if p]
+                    nodes.append({
+                        "tag": "p",
+                        "children": [{"tag": "b", "children": ["\u6765\u6e90: "]}, " \u2014 ".join(source_parts)],
+                    })
+            elif hot:
+                nodes.append({
+                    "tag": "p",
+                    "children": [{"tag": "b", "children": ["\u70ed\u5ea6: "]}, hot],
+                })
+            if image:
+                nodes.append({
+                    "tag": "img",
+                    "attrs": {"src": image},
+                })
+            if summary:
+                text = summary if summary_cap is None else summary[:summary_cap]
+                nodes.append({"tag": "p", "children": [text]})
+            if url:
+                nodes.append({
+                    "tag": "p",
+                    "children": [{"tag": "a", "attrs": {"href": url}, "children": ["\u67e5\u770b\u8be6\u60c5"]}],
+                })
+            nodes.append({"tag": "hr"})
+        return nodes
+
+    def _fit_telegraph_size(self, nodes: list, rebuild) -> list:
+        """Telegraph 页面内容上限 64KB，超了就把正文按二分法压缩到能放下为止"""
+        if len(json.dumps(nodes, ensure_ascii=False).encode("utf-8")) <= TELEGRAPH_CONTENT_LIMIT:
+            return nodes
+        lo, hi, best = 0, 60000, None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = rebuild(mid)
+            if len(json.dumps(candidate, ensure_ascii=False).encode("utf-8")) <= TELEGRAPH_CONTENT_LIMIT:
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best is None:
+            logger.warning("Telegraph 内容超限且压缩后仍放不下，仅保留标题")
+            return rebuild(0)
+        logger.info("Telegraph 内容超限，正文已压缩")
+        return best
+
+    def _split_content_pages(self, items: list, is_folo: bool, prefix: list) -> list:
+        """按 Telegraph 单页 64KB 上限把条目切成多页，正文保持完整"""
+        budget = TELEGRAPH_CONTENT_LIMIT - TELEGRAPH_NAV_RESERVE
+        pages: list = []
+        current: list = list(prefix)
+
+        def _size(nodes: list) -> int:
+            return len(json.dumps(nodes, ensure_ascii=False).encode("utf-8"))
+
+        for idx, item in enumerate(items[:50]):
+            item_nodes = self._build_content_item_nodes([item], is_folo, start_index=idx)
+            if _size(current + item_nodes) > budget and len(current) > len(prefix):
+                pages.append(current)
+                current = list(prefix)
+            if _size(current + item_nodes) > budget:
+                compressed = self._fit_telegraph_size(
+                    current + item_nodes,
+                    lambda cap: current + self._build_content_item_nodes(
+                        [item], is_folo, summary_cap=cap, start_index=idx),
+                )
+                item_nodes = compressed[len(current):]
+                if _size(current + item_nodes) > budget:
+                    logger.warning("单条内容超出 Telegraph 限制，已截断")
+            current = current + item_nodes
+        if len(current) > len(prefix) or not pages:
+            pages.append(current)
+        return pages
+
+    async def _create_paged_telegraph(self, client, token: str, pages: list, page_title: str) -> str:
+        """创建多页 Telegraph 页面并回填上一页/下一页链接"""
+        created = []
+        for idx, page_nodes in enumerate(pages):
+            title = f"{page_title} ({idx+1}/{len(pages)})"
+            resp = await client.post(
+                "https://api.telegra.ph/createPage",
+                json={
+                    "access_token": token,
+                    "title": title,
+                    "author_name": "AI\u8ba2\u9605\u52a9\u624b",
+                    "content": json.dumps(page_nodes, ensure_ascii=False),
+                },
+            )
+            data = resp.json()
+            if not data.get("ok"):
+                logger.warning(f"Telegraph 创建失败(第{idx+1}页): {data}")
+                break
+            created.append((data["result"]["url"], data["result"]["path"]))
+            await asyncio.sleep(0.5)
+
+        if not created:
+            return ""
+
+        for idx, (url, path) in enumerate(created):
+            nav = []
+            if idx > 0:
+                nav.append({"tag": "a", "attrs": {"href": created[idx-1][0]}, "children": ["\u2190 \u4e0a\u4e00\u9875"]})
+            if idx < len(created) - 1:
+                nav.append({"tag": "a", "attrs": {"href": created[idx+1][0]}, "children": ["\u4e0b\u4e00\u9875 \u2192"]})
+            if not nav:
+                continue
+            page_nodes = pages[idx] + [{"tag": "hr"}, {"tag": "p", "children": nav}]
+            await client.post(
+                "https://api.telegra.ph/editPage",
+                json={
+                    "access_token": token,
+                    "path": path,
+                    "title": f"{page_title} ({idx+1}/{len(created)})",
+                    "author_name": "AI\u8ba2\u9605\u52a9\u624b",
+                    "content": json.dumps(page_nodes, ensure_ascii=False),
+                },
+            )
+            await asyncio.sleep(0.5)
+        return created[0][0]
+
     async def _create_telegraph_page(self, items: list, source: str, ai_summary: str = "", is_folo: bool = False, is_audio: bool = False, source_type: str = "") -> str:
         try:
             import httpx
@@ -378,7 +519,7 @@ class NotificationService:
             )
             is_lingowhale = is_lingowhale_legacy or (source_type == "lingowhale_daily")
 
-            async with httpx.AsyncClient(proxies=None, timeout=15) as client:
+            async with httpx.AsyncClient(proxies=settings.PROXY_URL, timeout=15) as client:
                 acct_resp = await client.post(
                     "https://api.telegra.ph/createAccount",
                     json={"short_name": "AI_SubAssistant", "author_name": "AI\u8ba2\u9605\u52a9\u624b"},
@@ -390,6 +531,7 @@ class NotificationService:
                 token = acct["result"]["access_token"]
 
                 nodes = []
+                pages = None
                 if is_audio and items:
                     item = items[0]
                     item_title = item.get("title", "")
@@ -538,44 +680,9 @@ class NotificationService:
                         nodes.append({"tag": "blockquote", "children": [ai_summary]})
                         nodes.append({"tag": "hr"})
 
-                    max_items = min(len(items), 50)
-                    for i, item in enumerate(items[:max_items]):
-                        title = item.get("title", "")
-                        hot = item.get("hot", "")
-                        url = item.get("url", "")
-                        summary = item.get("summary", "")
-                        image = item.get("image", "")
-                        author = item.get("author", "")
-                        feed_title = item.get("feed_title", "")
-                        nodes.append({
-                            "tag": "h3",
-                            "children": [f"{i+1}. {title}"],
-                        })
-                        if is_folo:
-                            if author or feed_title:
-                                source_parts = [p for p in (author, feed_title) if p]
-                                nodes.append({
-                                    "tag": "p",
-                                    "children": [{"tag": "b", "children": ["\u6765\u6e90: "]}, " \u2014 ".join(source_parts)],
-                                })
-                        elif hot:
-                            nodes.append({
-                                "tag": "p",
-                                "children": [{"tag": "b", "children": ["\u70ed\u5ea6: "]}, hot],
-                            })
-                        if image:
-                            nodes.append({
-                                "tag": "img",
-                                "attrs": {"src": image},
-                            })
-                        if summary:
-                            nodes.append({"tag": "p", "children": [summary[:300]]})
-                        if url:
-                            nodes.append({
-                                "tag": "p",
-                                "children": [{"tag": "a", "attrs": {"href": url}, "children": ["\u67e5\u770b\u8be6\u60c5"]}],
-                            })
-                        nodes.append({"tag": "hr"})
+                    prefix = list(nodes)
+                    pages = self._split_content_pages(items, is_folo, prefix)
+                    nodes = pages[0] if pages else prefix
 
                 if is_audio:
                     page_title = f"{source} - \u97f3\u9891\u6458\u8981"
@@ -584,6 +691,13 @@ class NotificationService:
                 else:
                     page_title_suffix = "条内容" if is_folo else "条热门"
                     page_title = f"{source} - {len(items)}{page_title_suffix}"
+
+                if pages and len(pages) > 1:
+                    url = await self._create_paged_telegraph(client, token, pages, page_title)
+                    if url:
+                        logger.info(f"Telegraph 页面创建成功(共{len(pages)}页): {url}")
+                    return url
+
                 page_resp = await client.post(
                     "https://api.telegra.ph/createPage",
                     json={
@@ -688,5 +802,5 @@ class NotificationService:
         
         return await self._call_telegram_api(
             {"chat_id": chat_id, "text": warning_message, "parse_mode": "HTML"},
-            bot_id="token_warning",
+            bot_token,
         )

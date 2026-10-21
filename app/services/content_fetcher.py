@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import json
+import re
+import html as html_lib
 from typing import Dict, Any, Optional
 
 from app.core.config import settings
@@ -32,6 +34,48 @@ FOLO_VIEW_MAP = {
     "notifications": 5,
     "notification": 5,
 }
+
+_NON_IMAGE_EXT_RE = re.compile(r"\.(mp4|mov|m4v|webm|mkv|avi|flv|mp3|m4a|aac|ogg|wav|flac|opus)(\?|#|$)", re.I)
+_TG_CDN_RE = re.compile(r"^https://cdn\d*\.telesco\.pe/file/", re.I)
+_TG_POST_RE = re.compile(r"^https://t\.me/([A-Za-z0-9_]+)/(\d+)", re.I)
+_TG_PHOTO_RE = re.compile(
+    r"tgme_widget_message_photo[^>]*background-image:url\('(https://cdn\d*\.telesco\.pe/file/[^']+)'\)"
+)
+
+
+def html_to_text(html_content: str) -> str:
+    """把 Folo 的 content 字段（HTML）转成纯文本"""
+    if not html_content:
+        return ""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html_content)
+    text = re.sub(r"(?i)<li[^>]*>", "\n- ", text)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|h[1-6]|tr|blockquote|pre)\s*>", "\n\n", text)
+    text = re.sub(r"(?s)<[^>]+>", "", text)
+    text = html_lib.unescape(text)
+    text = re.sub(r"[ \t\xa0]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def pick_folo_image(media: list) -> str:
+    """从 Folo media 列表挑一张能渲染的图片，跳过视频/音频"""
+    for m in (media or []):
+        if not isinstance(m, dict):
+            continue
+        mtype = (m.get("type") or "").lower()
+        url = m.get("url") or ""
+        if mtype == "photo":
+            return url
+        if mtype == "video":
+            poster = m.get("preview_image_url") or ""
+            if poster.startswith("http"):
+                return poster
+            continue
+        if url and not _NON_IMAGE_EXT_RE.search(url):
+            return url
+    return ""
 
 def normalize_folo_view(view: Any) -> int:
     if view is None:
@@ -106,6 +150,61 @@ class ContentFetcher:
             logger.error(f"抓取知乎热榜失败: {e}")
             return {"success": False, "error": str(e), "items": [], "count": 0}
 
+    async def _refresh_telegram_images(self, items: list) -> int:
+        """修复 Telegram CDN 失效的图片地址
+
+        Telegram 的 file URL 会轮换，Folo 存的是旧地址，推送时直接裂图。
+        先 HEAD 校验，失效的再抓原文预览页取新的 URL，取不到就置空避免裂图。
+        """
+        targets = []
+        for it in items:
+            url = it.get("image") or ""
+            if not _TG_CDN_RE.match(url):
+                continue
+            m = _TG_POST_RE.match(it.get("url") or "")
+            if m:
+                targets.append((it, url, m.group(1), m.group(2)))
+        if not targets:
+            return 0
+
+        sem = asyncio.Semaphore(8)
+        fixed = 0
+
+        async def handle(it, url, channel, post_id):
+            nonlocal fixed
+            async with sem:
+                try:
+                    resp = await session.head(
+                        url, timeout=aiohttp.ClientTimeout(total=15),
+                        proxy=settings.PROXY_URL, allow_redirects=True,
+                    )
+                    if resp.status != 404:
+                        return
+                except Exception:
+                    return
+                found = None
+                try:
+                    page = await session.get(
+                        f"https://t.me/s/{channel}/{post_id}",
+                        timeout=aiohttp.ClientTimeout(total=20),
+                        proxy=settings.PROXY_URL,
+                    )
+                    found = _TG_PHOTO_RE.search(await page.text())
+                except Exception:
+                    found = None
+                if found:
+                    it["image"] = found.group(1)
+                    it["image_refreshed"] = True
+                    fixed += 1
+                else:
+                    it["image"] = ""
+
+        async with _create_session() as session:
+            await asyncio.gather(*[handle(*t) for t in targets], return_exceptions=True)
+        if fixed:
+            logger.info(f"Folo 图片地址修复: {fixed}/{len(targets)} 条失效的 Telegram 图已换新")
+        return fixed
+
     async def fetch_folo_timeline(self, token: Optional[str] = None, limit: int = 20,
                                    view: Any = None, unread_only: Optional[bool] = None,
                                    cursor: Optional[str] = None,
@@ -135,10 +234,13 @@ class ContentFetcher:
             folo_view = normalize_folo_view(view)
 
             if required_unread is None:
-                return await self._fetch_folo_timeline_single(
+                result = await self._fetch_folo_timeline_single(
                     url=url, headers=headers, folo_view=folo_view,
                     limit=limit, unread_only=unread_only, cursor=cursor,
                 )
+                if result.get("success"):
+                    await self._refresh_telegram_images(result.get("items", []))
+                return result
 
             all_items = []
             current_cursor = cursor
@@ -164,6 +266,7 @@ class ContentFetcher:
                 current_cursor = last_next_cursor
 
             final_items = all_items[:required_unread]
+            await self._refresh_telegram_images(final_items)
 
             return {
                 "success": True,
@@ -193,6 +296,8 @@ class ContentFetcher:
         # 所有 Folo 视图使用 read:false 参数，让 API 只返回未读条目
         # Folo 网站使用此参数，经测试对所有视图有效
         payload["read"] = False
+        # 不带 withContent 时 API 只返回约 140 字符的 description 摘要，带上才有完整正文
+        payload["withContent"] = True
 
         async with _create_session() as session:
             async with session.post(url, json=payload, headers=headers, timeout=aiohttp.ClientTimeout(total=30), proxy=settings.PROXY_URL) as resp:
@@ -218,13 +323,12 @@ class ContentFetcher:
                     if not title:
                         continue
                     entry_url = entry_data.get("url", "")
-                    summary = entry_data.get("description", "") or entry_data.get("summary") or ""
+                    summary = html_to_text(entry_data.get("content") or "")
+                    if not summary:
+                        summary = entry_data.get("description", "") or entry_data.get("summary") or ""
                     author = entry_data.get("author", "") or feed_data.get("title", "")
                     feed_title = feed_data.get("title", "")
-                    image = ""
-                    media = entry_data.get("media", [])
-                    if media:
-                        image = media[0].get("url", "")
+                    image = pick_folo_image(entry_data.get("media"))
                     entry_id = entry_data.get("id", "")
                     audio_url = ""
                     for att in (entry_data.get("attachments") or []):
@@ -252,7 +356,7 @@ class ContentFetcher:
                         "url": entry_url,
                         "author": author,
                         "feed_title": feed_title,
-                        "summary": summary[:500],
+                        "summary": summary,
                         "image": image,
                         "audio_url": audio_url,
                         "published_at": entry_data.get("publishedAt", ""),
