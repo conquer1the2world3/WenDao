@@ -124,77 +124,25 @@ docker compose logs -f app
 curl http://localhost:8000/api/v1/health/
 ```
 
-## GitHub Actions CI/CD 配置（Self-Hosted Runner）
+## GitHub Actions 纯云端 CI/CD 配置
 
-如果部署在自托管服务器（Linux / WSL）上，不需要 SSH 部署，可通过 GitHub Actions **self-hosted runner** 直接在宿主机执行部署。
-
-### 1. 注册 Self-Hosted Runner
-
-去你的 GitHub 仓库：
-
-`Settings` → `Actions` → `Runners` → `New self-hosted runner`
-
-选择 `Linux`，会看到类似下面的注册命令，在目标主机上执行：
-
-```bash
-# 创建工作目录
-mkdir -p /home/actions-runner && cd /home/actions-runner
-
-# 下载 runner（版本号以 GitHub 页面为准）
-curl -o actions-runner-linux-x64-2.322.0.tar.gz -L \
-  https://github.com/actions/runner/releases/download/v2.322.0/actions-runner-linux-x64-2.322.0.tar.gz
-
-# 解压
-tar xzf actions-runner-linux-x64-2.322.0.tar.gz
-
-# 配置（会提示输入 token，从 GitHub 页面复制）
-./config.sh --url https://github.com/conquer1the2world3/WenDao --token <你的token>
-```
-
-**配置提示**：
-- Runner name：默认 `<your-runner-name>`（回车即可）
-- Labels：直接回车跳过（默认 label 为 `self-hosted`）
-- Work folder：直接回车（默认 `_work`）
-
-### 2. 启动 Runner
-
-```bash
-# 先前台测试
-./run.sh
-
-# 看到 "Listening for Jobs" 就成功了，Ctrl+C 退出
-# 然后设为系统服务，开机自启
-sudo ./svc.sh install
-sudo ./svc.sh start
-```
-
-### 3. 验证 Runner 状态
-
-回到 GitHub 仓库页面：`Settings` → `Actions` → `Runners`
-
-应该看到你的 runner 显示为 **Idle**（绿色）。
-
-### 4. 触发部署
-
-推送代码到 `main` 分支，自动触发部署：
-
-```bash
-git add .
-git commit -m "feat: some change"
-git push origin main
-```
-
-查看部署进度：`https://github.com/conquer1the2world3/WenDao/actions`
+项目所有 GitHub Actions 任务均运行在 GitHub 云端托管环境（`ubuntu-latest`），**无需自建 self-hosted runner，也无需额外配置 Secrets**（直接使用内置 `GITHUB_TOKEN`）。
 
 ### Workflow 说明
 
-- **test job**：在 GitHub 云 runner 上运行测试
-- **deploy job**：在 `self-hosted` runner 上执行（需在仓库 `Settings → Secrets and variables → Actions → Variables` 中配置 `DEPLOY_DIR` 指向部署目录）
-  - `git pull` 拉取最新代码
-  - `docker compose build` 构建镜像
-  - `docker compose up -d` 启动服务
-  - 健康检查验证
-  - 清理旧镜像
+查看运行进度：`https://github.com/conquer1the2world3/WenDao/actions`
+
+- **test job**（`ubuntu-latest`）：在 push / PR / 手动触发时安装依赖并运行全部 `pytest` 单元测试
+- **deploy job**（`ubuntu-latest`，推送到 `main`、打 `v*` 标签或手动 `workflow_dispatch` 时运行）：
+  - 在云端用 `.env.example` 拉起独立 `docker compose`（`app` + `redis`）栈，轮询 `/api/v1/health/` 验证 `status=healthy` 且 `redis_connected=true`
+  - 验证通过后自动构建镜像并推送至 GitHub Container Registry（`ghcr.io/<owner>/<repo>`），生成 `latest` / 版本号 / `sha-` 标签
+- **release job**（`ubuntu-latest`，推送 `v*` 标签时运行）：在 `test` 与 `deploy` 均通过后自动发布 GitHub Release
+
+### 拉取云端构建的镜像
+
+```bash
+docker pull ghcr.io/conquer1the2world3/wendao:latest
+```
 
 ## 常用命令
 
@@ -291,26 +239,10 @@ curl -v http://localhost:8000/api/v1/health/liveness
 docker compose exec app curl -v http://redis:6379
 ```
 
-### 5. GitHub Actions 失败（Self-Hosted Runner）
+### 5. GitHub Actions 云端发布失败
 
-```bash
-# 检查 runner 是否在线
-cd /home/actions-runner
-sudo ./svc.sh status
-
-# 查看 runner 日志
-sudo journalctl -u actions.runner.<your-runner-name>.service -n 50
-
-# 重启 runner
-sudo ./svc.sh restart
-
-# 检查 Docker 权限（runner 用户需要能运行 docker）
-sudo usermod -aG docker $USER
-# 重新登录或重启 runner 后生效
-
-# 测试 runner 是否能正常运行命令
-sudo -u <runner_user> docker ps
-```
+- 确认仓库 `Settings → Actions → General → Workflow permissions` 允许读取/写入（workflow 已显式声明 `packages: write` 和 `contents: write`）
+- 若 `deploy` 的冒烟测试超时，在 Actions 日志中查看 `docker compose logs` 输出定位启动异常
 
 ## 性能优化
 

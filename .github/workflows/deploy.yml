@@ -1,4 +1,4 @@
-name: CI, Release & Deploy
+name: CI, Release & Cloud Deploy
 
 on:
   push:
@@ -30,10 +30,74 @@ jobs:
       - name: Run tests
         run: python -m pytest tests/ -v
 
+  deploy:
+    name: Cloud Deploy (Smoke Test & Publish GHCR Image)
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Verify standalone Docker Compose stack
+        run: |
+          set -e
+          cp .env.example .env
+          docker compose up -d --build
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/api/v1/health/ > /tmp/health.json && \
+               python3 -c 'import json; d=json.load(open("/tmp/health.json")); assert d.get("status")=="healthy" and d.get("redis_connected") is True'; then
+              echo "=== Cloud smoke test passed ==="
+              python3 -m json.tool /tmp/health.json
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "=== Health check timed out ==="
+              docker compose logs
+              exit 1
+            fi
+            sleep 2
+          done
+          docker compose down -v
+          rm -f .env
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+
+      - name: Build and push Docker image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: test
+    needs: [test, deploy]
     if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
@@ -50,29 +114,3 @@ jobs:
           gh release create "$TAG" \
             --title "Release $TAG" \
             --generate-notes
-
-  deploy:
-    name: Deploy to Self-Hosted Server (Manual)
-    runs-on: self-hosted
-    needs: test
-    if: github.event_name == 'workflow_dispatch'
-    steps:
-      - name: Pull latest code and restart systemd service
-        env:
-          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
-        run: |
-          set -e
-          if [ -z "$DEPLOY_DIR" ]; then
-            echo "Please configure repository variable DEPLOY_DIR (path to project checkout on the self-hosted runner)." >&2
-            exit 1
-          fi
-          cd "$DEPLOY_DIR"
-          echo "=== Pulling latest code in $DEPLOY_DIR ==="
-          git pull origin main
-
-          echo "=== Restarting ai-subscription.service ==="
-          sudo systemctl restart ai-subscription.service
-          sleep 3
-
-          echo "=== Waiting for health check ==="
-          curl -sf http://127.0.0.1:8000/api/v1/health/ | python3 -m json.tool
