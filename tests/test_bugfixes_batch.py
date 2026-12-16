@@ -340,3 +340,33 @@ async def test_validate_public_http_url_via_proxy_allows_public_domain_blocks_pr
     ):
         with pytest.raises(UnsafeURLError):
             await validate_public_http_url(bad, via_proxy=True)
+
+
+# ---------------------------------------------------------------------------
+# 7. Audio full transcription + translation Telegraph auto-pagination (>64KB)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_audio_full_page_auto_paginates_when_exceeding_telegraph_limit():
+    import json
+    from app.services.notification_service import NotificationService, TELEGRAPH_CONTENT_LIMIT
+
+    svc = NotificationService()
+    # 25KB English transcript (single giant line like Whisper output) + 30KB Chinese translation (>64KB UTF-8)
+    long_en = "This is a long podcast sentence about global politics. " * 500
+    long_zh = "这是一段关于国际政治的完整中文翻译段落，用于验证超长播客分页功能。" * 400
+
+    mock_client = MagicMock()
+    paged_mock = AsyncMock(return_value="https://telegra.ph/audio-full-page-1")
+    with patch.object(svc, "_create_paged_telegraph", new=paged_mock):
+        url = await svc._create_audio_full_page(
+            mock_client, "tok", "Americast Episode", "folo播客", long_en, long_zh
+        )
+
+    assert url == "https://telegra.ph/audio-full-page-1"
+    paged_mock.assert_awaited_once()
+    pages = paged_mock.call_args[0][2]
+    assert len(pages) >= 2
+    for p in pages:
+        assert len(json.dumps(p, ensure_ascii=False).encode("utf-8")) <= TELEGRAPH_CONTENT_LIMIT

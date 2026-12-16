@@ -1177,34 +1177,68 @@ class NotificationService:
             logger.warning(f"Telegraph\u5f02\u5e38: {e}")
             return ""
 
+    @staticmethod
+    def _chunk_text_to_paragraphs(text: str, max_chars: int = 1200) -> list:
+        """将超长单行文本（如 Whisper 无换行转录）按句末标点切分为易读段落，避免单节点超 Telegraph 64KB 限制。"""
+        paragraphs: list = []
+        for raw_line in (text or "").split("\n"):
+            para = raw_line.strip()
+            if not para:
+                continue
+            while len(para) > max_chars:
+                # 优先在句末标点处断段
+                cut = -1
+                for sep in ("。", "！", "？", ". ", "! ", "? ", "；", "; "):
+                    pos = para.rfind(sep, max_chars // 2, max_chars)
+                    if pos > cut:
+                        cut = pos + len(sep)
+                if cut <= 0:
+                    cut = para.rfind(" ", max_chars // 2, max_chars)
+                if cut <= 0:
+                    cut = max_chars
+                chunk = para[:cut].strip()
+                if chunk:
+                    paragraphs.append(chunk)
+                para = para[cut:].strip()
+            if para:
+                paragraphs.append(para)
+        return paragraphs
+
     async def _create_audio_full_page(
         self, client, token: str, item_title: str, source: str,
         transcription: str, full_translation: str,
     ) -> str:
         try:
-            nodes = []
+            prefix: list = []
             if item_title:
-                nodes.append({"tag": "h3", "children": [item_title]})
-                nodes.append({"tag": "hr"})
-            nodes.append({"tag": "h3", "children": ["\U0001f399 \u82f1\u6587\u539f\u6587 (Full Transcription)"]})
-            for para in transcription.split("\n"):
-                para = para.strip()
-                if para:
-                    nodes.append({"tag": "p", "children": [para]})
-            nodes.append({"tag": "hr"})
-            nodes.append({"tag": "h3", "children": ["\U0001f4dd \u4e2d\u6587\u7ffb\u8bd1 (Chinese Translation)"]})
-            for para in full_translation.split("\n"):
-                para = para.strip()
-                if para:
-                    nodes.append({"tag": "p", "children": [para]})
+                prefix.append({"tag": "h3", "children": [item_title]})
+                prefix.append({"tag": "hr"})
+
+            blocks: list = [
+                [{"tag": "h3", "children": ["\U0001f4dd \u4e2d\u6587\u7ffb\u8bd1 (Chinese Translation)"]}],
+            ]
+            for para in self._chunk_text_to_paragraphs(full_translation):
+                blocks.append([{"tag": "p", "children": [para]}])
+            blocks.append([{"tag": "hr"}])
+            blocks.append([{"tag": "h3", "children": ["\U0001f399 \u82f1\u6587\u539f\u6587 (Full Transcription)"]}])
+            for para in self._chunk_text_to_paragraphs(transcription):
+                blocks.append([{"tag": "p", "children": [para]}])
+
+            pages = self._split_nodes_into_pages(blocks, prefix=prefix)
             page_title = f"{source} - \u5168\u6587\u8f6c\u5199\u4e0e\u7ffb\u8bd1"
+            if len(pages) > 1:
+                url = await self._create_paged_telegraph(client, token, pages, page_title)
+                if url:
+                    logger.info(f"Telegraph \u5168\u6587\u9875\u9762\u521b\u5efa\u6210\u529f(\u5171{len(pages)}\u9875): {url}")
+                return url
+
             page_resp = await client.post(
                 "https://api.telegra.ph/createPage",
                 json={
                     "access_token": token,
                     "title": page_title,
                     "author_name": "AI\u8ba2\u9605\u52a9\u624b",
-                    "content": json.dumps(nodes, ensure_ascii=False),
+                    "content": json.dumps(pages[0], ensure_ascii=False),
                 },
             )
             page = page_resp.json()
