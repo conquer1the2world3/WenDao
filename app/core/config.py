@@ -34,7 +34,7 @@ class Settings(BaseSettings):
     SCORING_THINK: bool = False
     SCORING_CONCURRENCY: int = 2
 
-    # Pass-2 深度摘要/富化大模型配置（留空自动回退到 OPENAI_*；推荐本地高速 MoE 如 qwen4-35b-a3b @ 127.0.0.1:8090/v1）
+    # Pass-2 深度摘要/富化大模型配置（留空自动回退到 OPENAI_*；支持任意 OpenAI 兼容高上下文端点）
     ENRICH_API_KEY: str = ""
     ENRICH_BASE_URL: str = ""
     ENRICH_MODEL: str = ""
@@ -104,7 +104,7 @@ class Settings(BaseSettings):
 
     # Whisper (faster-whisper) 音频转录配置
     WHISPER_MODEL_SIZE: str = "large-v3"   # tiny/base/small/medium/large-v3
-    WHISPER_DEVICE: str = "cuda"           # cpu or cuda (RTX 5060 Ti 16GB)
+    WHISPER_DEVICE: str = "cuda"           # cpu or cuda
 
     # 代理配置（用于 aiohttp 外部 API 调用）
     PROXY_URL: Optional[str] = None

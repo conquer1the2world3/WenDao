@@ -190,7 +190,7 @@ A: 使用 `/model` 命令或修改 agent 配置中的 `model` 字段。
 
 - 全局配置: `~/.config/opencode/opencode.json`
 - 认证文件: `~/.local/share/opencode/auth.json`
-- 项目配置: `/mnt/e/ai-subscription-assistant/opencode.json`
+- 项目配置: `<project-root>/opencode.json`
 - 记忆系统: `~/.claude-mem/claude-mem.db`
 
 ## 10. 更新日志

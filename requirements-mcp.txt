@@ -1,5 +1,5 @@
 # 原生 MCP 服务器 (`python -m app.mcp`) 独立依赖
-# 因 mcp>=1.0.0 要求较新版本的 pydantic，建议在独立 venv（如 Hermes venv）中安装，避免与主服务 pydantic==2.5.0 冲突
+# 因 mcp>=1.0.0 要求较新版本的 pydantic，建议在独立 venv 中安装，避免与主服务 pydantic==2.5.0 冲突
 mcp>=1.0.0
 httpx>=0.25.0
 python-dotenv>=1.0.0

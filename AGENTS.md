@@ -18,17 +18,14 @@ systemctl is-active ai-subscription
 ## 服务由 systemd 托管（2026-12-02 起）
 
 应用不再是前台 `nohup uvicorn` 进程，而是 systemd 服务 `/etc/systemd/system/ai-subscription.service`
-（`User=vps_zfsilll`，`WorkingDirectory=/mnt/e/ai-subscription-assistant`，`Restart=always`，`RestartSec=10`）。
+（`User=<your-user>`，`WorkingDirectory=/path/to/WenDao`，`Restart=always`，`RestartSec=10`）。
 
-**开机自动拉起的完整链路**（四环，缺一不可）：
+**开机自动拉起链路示例（Linux systemd / WSL）**：
 
 ```
-Windows 登录
- └─ 启动文件夹 WSL-KeepAlive.vbs        # wsl.exe -d Debian -u root -- sleep 2147483647
-     └─ .wslconfig: systemd=true        # systemd 作为 PID 1
-         ├─ redis-server.service        # enabled，ai-subscription 通过 Requires/After 依赖它
-         ├─ opencode-web.service        # enabled
-         └─ ai-subscription.service     # enabled
+systemd (PID 1)
+ ├─ redis-server.service        # enabled，ai-subscription 通过 Requires/After 依赖它
+ └─ ai-subscription.service     # enabled
 ```
 
 **为什么必须单 worker**：`TelegramPolling` 长轮询和 APScheduler 都是进程内单例，`--workers > 1` 会导致同一通知重复推送。unit 里因此不带 `--workers`，也不要加 `--reload`（开发模式，配合 systemd 会反复重启）。
@@ -52,13 +49,13 @@ systemd 认为进程异常退出 → 10 秒后自动拉起一个新实例 → �
 
 - `TimeoutStartSec=180`：首次启动或 embedding 维度变化时，RAG 索引重建需 ~40–60 秒（`EMBEDDING_MODEL` 默认 `qwen3-embedding:8b`，`EMBEDDING_DIM` 默认 4096）。
 - 重启后请 `sleep 70` 再打健康检查；Redis 已缓存同维度 embedding 时则瞬时完成。
-- Ollama 在 Windows 侧由启动文件夹的 `Ollama.lnk` 拉起，与 WSL 启动存在竞态。若日志出现 AI 调用失败，先确认 `curl -s http://localhost:11434/api/tags` 可达。
+- 若外部/本地 Ollama 服务尚未就绪，启动期可能出现 AI 调用失败，先确认 `curl -s http://localhost:11434/api/tags` 可达。
 
 ## Diagnostics: Proxy / Network Issues (2026-06-08)
 
 ### Context
-- `.env` has `PROXY_URL=http://127.0.0.1:10808` (local proxy, Clash/v2ray/sing-box mixed port)
-- System env also has `HTTP_PROXY=http://127.0.0.1:10808` and `HTTPS_PROXY=http://127.0.0.1:10808`
+- `.env` has `PROXY_URL=http://127.0.0.1:<proxy-port>` (local HTTP/SOCKS proxy mixed port)
+- System env may also have `HTTP_PROXY=http://127.0.0.1:<proxy-port>` and `HTTPS_PROXY=http://127.0.0.1:<proxy-port>`
 - `NO_PROXY` includes `localhost`, `127.*`, etc. — urllib bypasses proxy for localhost/Ollama correctly
 - aiohttp 3.9.1 is used for all Telegram API calls
 
@@ -109,7 +106,7 @@ curl -s http://localhost:8000/api/v1/health/ | python3 -m json.tool
 python3 --version && echo "HTTP_PROXY=$HTTP_PROXY" && echo "NO_PROXY=$NO_PROXY"
 
 # Test proxy connectivity
-python3 -c "import aiohttp,asyncio; asyncio.run(aiohttp.ClientSession().__aenter__().get('https://api.telegram.org/bot<TOKEN>/getMe', proxy='http://127.0.0.1:10808').__aenter__().json())"
+python3 -c "import aiohttp,asyncio; asyncio.run(aiohttp.ClientSession().__aenter__().get('https://api.telegram.org/bot<TOKEN>/getMe', proxy='http://127.0.0.1:<proxy-port>').__aenter__().json())"
 
 # List all proxy usage in code
 grep -rn "PROXY_URL\|proxy=" app/ --include="*.py" | grep -v __pycache__ | grep -v ".pyc"

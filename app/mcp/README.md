@@ -1,6 +1,6 @@
 # AI Subscription Assistant MCP Server
 
-原生 MCP（Model Context Protocol）服务，将 `ai-subscription-assistant` 的订阅管理、配置热修改、预设发现、手动触发/重试、历史记录、RAG 语义检索、系统监控与阶段化运行快照（`RunStore`）以统一结构化 JSON 协议暴露给外部 AI 客户端（Hermes / Claude Desktop / Cursor / Antigravity 等）。
+原生 MCP（Model Context Protocol）服务，将 `WenDao` 的订阅管理、配置热修改、预设发现、手动触发/重试、历史记录、RAG 语义检索、系统监控与阶段化运行快照（`RunStore`）以统一结构化 JSON 协议暴露给外部 AI 客户端（Claude Desktop / Cursor / Antigravity 等主流 MCP 客户端）。
 
 ## 启动方式
 
@@ -16,17 +16,40 @@ SUBSCRIPTION_API_KEY=your-api-key \
 python -m app.mcp --transport stdio
 ```
 
-### Windows 下复用已安装 `mcp` 的虚拟环境（例如 Hermes venv）
+### MCP 客户端配置示例（stdio）
+
+在独立虚拟环境安装 `requirements-mcp.txt` 后，在客户端的 MCP 配置文件中添加：
+
+**Linux / macOS：**
 
 ```json
 {
   "mcpServers": {
-    "ai-subscription-assistant": {
-      "command": "E:\\hermes\\hermes-agent\\.venv\\Scripts\\python.exe",
+    "wendao": {
+      "command": "/path/to/mcp-venv/bin/python",
       "args": ["-m", "app.mcp"],
       "env": {
-        "PYTHONPATH": "E:\\ai-subscription-assistant",
-        "SUBSCRIPTION_ASSISTANT_BASE_URL": "http://127.0.0.1:8000"
+        "PYTHONPATH": "/path/to/WenDao",
+        "SUBSCRIPTION_ASSISTANT_BASE_URL": "http://127.0.0.1:8000",
+        "SUBSCRIPTION_API_KEY": "your-api-key"
+      }
+    }
+  }
+}
+```
+
+**Windows：**
+
+```json
+{
+  "mcpServers": {
+    "wendao": {
+      "command": "C:\\path\\to\\mcp-venv\\Scripts\\python.exe",
+      "args": ["-m", "app.mcp"],
+      "env": {
+        "PYTHONPATH": "C:\\path\\to\\WenDao",
+        "SUBSCRIPTION_ASSISTANT_BASE_URL": "http://127.0.0.1:8000",
+        "SUBSCRIPTION_API_KEY": "your-api-key"
       }
     }
   }

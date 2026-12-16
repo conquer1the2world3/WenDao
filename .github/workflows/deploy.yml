@@ -52,16 +52,22 @@ jobs:
             --generate-notes
 
   deploy:
-    name: Deploy to Local WSL Server (Manual)
+    name: Deploy to Self-Hosted Server (Manual)
     runs-on: self-hosted
     needs: test
     if: github.event_name == 'workflow_dispatch'
     steps:
       - name: Pull latest code and restart systemd service
-        working-directory: /mnt/e/ai-subscription-assistant
+        env:
+          DEPLOY_DIR: ${{ vars.DEPLOY_DIR }}
         run: |
           set -e
-          echo "=== Pulling latest code ==="
+          if [ -z "$DEPLOY_DIR" ]; then
+            echo "Please configure repository variable DEPLOY_DIR (path to project checkout on the self-hosted runner)." >&2
+            exit 1
+          fi
+          cd "$DEPLOY_DIR"
+          echo "=== Pulling latest code in $DEPLOY_DIR ==="
           git pull origin main
 
           echo "=== Restarting ai-subscription.service ==="

@@ -100,7 +100,7 @@ class TestAiUtils:
         assert len(prefix) == 100
 
     def test_is_ollama_endpoint_distinguishes_local_vllm_or_llama_cpp(self):
-        assert is_ollama_endpoint("http://192.168.0.103:11434/v1/", "ollama") is True
+        assert is_ollama_endpoint("http://192.168.1.100:11434/v1/", "ollama") is True
         assert is_ollama_endpoint("http://127.0.0.1:11434/v1", "") is True
         # Fast MoE local OpenAI endpoint on port 8090 must NOT be treated as Ollama
         assert is_ollama_endpoint("http://127.0.0.1:8090/v1", "local") is False

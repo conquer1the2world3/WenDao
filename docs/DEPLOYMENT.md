@@ -126,7 +126,7 @@ curl http://localhost:8000/api/v1/health/
 
 ## GitHub Actions CI/CD 配置（Self-Hosted Runner）
 
-由于服务器就在 WSL 本地，不需要 SSH 部署。GitHub Actions 通过 **self-hosted runner** 直接在 WSL 上执行部署。
+如果部署在自托管服务器（Linux / WSL）上，不需要 SSH 部署，可通过 GitHub Actions **self-hosted runner** 直接在宿主机执行部署。
 
 ### 1. 注册 Self-Hosted Runner
 
@@ -134,7 +134,7 @@ curl http://localhost:8000/api/v1/health/
 
 `Settings` → `Actions` → `Runners` → `New self-hosted runner`
 
-选择 `Linux`，会看到类似下面的注册命令，在 WSL 中执行：
+选择 `Linux`，会看到类似下面的注册命令，在目标主机上执行：
 
 ```bash
 # 创建工作目录
@@ -152,7 +152,7 @@ tar xzf actions-runner-linux-x64-2.322.0.tar.gz
 ```
 
 **配置提示**：
-- Runner name：默认 `zfsjlll-server`（回车即可）
+- Runner name：默认 `<your-runner-name>`（回车即可）
 - Labels：直接回车跳过（默认 label 为 `self-hosted`）
 - Work folder：直接回车（默认 `_work`）
 
@@ -189,7 +189,7 @@ git push origin main
 ### Workflow 说明
 
 - **test job**：在 GitHub 云 runner 上运行测试
-- **deploy job**：在 `self-hosted` runner（你的 WSL）上执行
+- **deploy job**：在 `self-hosted` runner 上执行（需在仓库 `Settings → Secrets and variables → Actions → Variables` 中配置 `DEPLOY_DIR` 指向部署目录）
   - `git pull` 拉取最新代码
   - `docker compose build` 构建镜像
   - `docker compose up -d` 启动服务
@@ -299,7 +299,7 @@ cd /home/actions-runner
 sudo ./svc.sh status
 
 # 查看 runner 日志
-sudo journalctl -u actions.runner.zfsjlll-server.service -n 50
+sudo journalctl -u actions.runner.<your-runner-name>.service -n 50
 
 # 重启 runner
 sudo ./svc.sh restart
