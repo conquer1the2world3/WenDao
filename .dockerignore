@@ -1,6 +1,7 @@
 # Version control
 .git/
 .gitignore
+.github/
 
 # Python
 __pycache__/
@@ -20,51 +21,36 @@ venv/
 .venv/
 env/
 
-# IDE
+# IDE & OS
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
-
-# OS
 .DS_Store
 Thumbs.db
 Desktop.ini
 
-# Logs
+# Runtime / local secrets / logs
 logs/
 *.log
-
-# Runtime data
 data/
 dump.rdb
-
-# Environment files (sensitive)
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
-# Documentation
-docs/
-*.md
-!README.md
-
-# Tests
-tests/
-
-# Docker
-Dockerfile
-Dockerfile.simple
-docker-compose.yml
-.dockerignore
-
-# OpenCode workspace state
+# Local tools & self-hosted runner
+actions-runner/
+.omo/
 .opencode/
-omo/
 
-# Redis config (mounted via volume)
-config/redis.conf
-
-# Scripts
+# Docs & tests (keep profiles/**/*.md!)
+docs/
+tests/
+README.md
+AGENTS.md
+Dockerfile
+docker-compose*.yml
+.dockerignore
 scripts/

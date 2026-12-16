@@ -15,7 +15,7 @@ Usage:
     python -m app.scripts.migrate_rssbot --opml /tmp/rssbot_export.opml --apply --cron "0 */2 * * *"
 
     # 单条快速接入
-    python -m app.scripts.migrate_rssbot --feed-url https://rsshub.002724.xyz:16666/v2ex/topics/latest --apply
+    python -m app.scripts.migrate_rssbot --feed-url https://rsshub.app/v2ex/topics/latest --apply
 """
 import argparse
 import asyncio

@@ -1,20 +1,23 @@
+# ==============================================================================
+# WenDao (AI Subscription Assistant) - 独立容器编排（不依赖 WSL / 宿主机 Redis）
+# 用法:
+#   默认启动 (8000 端口): docker compose up -d --build
+#   自定义端口验证:       APP_PORT=18000 docker compose -p wendao-verify up -d --build
+#   启用 GPU (可选):      docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+# ==============================================================================
+
 services:
-  # Redis服务
   redis:
     image: redis:7-alpine
-    container_name: ai-subscription-redis
     restart: unless-stopped
-    ports:
-      - "6380:6379"
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
     volumes:
       - redis_data:/data
-      - ./config/redis.conf:/usr/local/etc/redis/redis.conf
-    command: redis-server /usr/local/etc/redis/redis.conf
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 5
     networks:
       - subscription-network
     logging:
@@ -23,65 +26,57 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # 主应用服务
   app:
-    build: .
-    container_name: ai-subscription-app
+    build:
+      context: .
+      dockerfile: Dockerfile
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "${APP_PORT:-8000}:8000"
     depends_on:
       redis:
         condition: service_healthy
     env_file:
-      - .env
-      - .env.docker
+      - path: .env
+        required: false
     environment:
-      - REDIS_HOST=redis
-      - REDIS_PORT=6379
-      - SCHEDULER_INTERVAL_MINUTES=1
-      - HOST=0.0.0.0
-      - PORT=8000
+      # 始终指向本编排内的独立 Redis 容器，不依赖宿主机/WSL 的 Redis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      HOST: "0.0.0.0"
+      PORT: "8000"
+      WHISPER_DEVICE: "${DOCKER_WHISPER_DEVICE:-cpu}"
+      API_BASE_URL: "http://127.0.0.1:8000"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ./logs:/app/logs
-      - ./data:/app/data
+      - app_logs:/app/logs
+      - app_data:/app/data
     networks:
       - subscription-network
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health/liveness"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/liveness', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 40s
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+      start_period: 30s
     logging:
       driver: "json-file"
       options:
         max-size: "50m"
         max-file: "5"
-    command: >
-      sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1"
 
-  # 监控服务（可选）
+  # 可选监控服务：docker compose --profile monitoring up -d
   monitor:
     image: grafana/grafana:latest
-    container_name: ai-subscription-monitor
     restart: unless-stopped
     ports:
-      - "3001:3000"
+      - "${GRAFANA_PORT:-3001}:3000"
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-admin}"
     volumes:
       - grafana_data:/var/lib/grafana
-      - ./config/grafana/provisioning:/etc/grafana/provisioning
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
     networks:
       - subscription-network
     profiles:
@@ -89,6 +84,10 @@ services:
 
 volumes:
   redis_data:
+    driver: local
+  app_logs:
+    driver: local
+  app_data:
     driver: local
   grafana_data:
     driver: local

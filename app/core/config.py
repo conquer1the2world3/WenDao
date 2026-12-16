@@ -98,8 +98,8 @@ class Settings(BaseSettings):
     LINGOWHALE_GUEST_ID: str = ""
     LINGOWHALE_TRACE_ID: str = ""
 
-    # RSS 数据源配置（自部署 RSSHub + 任意 RSS/Atom 源）
-    RSSHUB_BASE_URL: str = "https://rsshub.002724.xyz:16666"
+    # RSS 数据源配置（可改为自部署 RSSHub 地址或任意 RSS/Atom 源）
+    RSSHUB_BASE_URL: str = "https://rsshub.app"
     RSS_DEFAULT_LIMIT: int = 10
 
     # Whisper (faster-whisper) 音频转录配置

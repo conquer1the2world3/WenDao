@@ -1689,7 +1689,7 @@ class TelegramPolling:
                 await self._send_text(chat_id,
                     "<b>创建 RSS 订阅</b>\n\n"
                     "请输入 Feed 地址（二选一）：\n"
-                    "• 完整 URL，如 https://rsshub.002724.xyz:16666/v2ex/topics/latest\n"
+                    "• 完整 URL，如 https://rsshub.app/v2ex/topics/latest\n"
                     "• RSSHub 路由路径，如 v2ex/topics/latest（自动拼接服务器 RSSHUB_BASE_URL）\n"
                     "• 任意 RSS/Atom 地址均可")
                 return

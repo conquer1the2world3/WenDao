@@ -1,0 +1,13 @@
+# 可选 NVIDIA GPU 透传覆盖文件（配合 faster-whisper CUDA 转录使用）
+# 用法: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+services:
+  app:
+    environment:
+      WHISPER_DEVICE: cuda
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
