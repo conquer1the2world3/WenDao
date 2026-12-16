@@ -370,3 +370,26 @@ async def test_audio_full_page_auto_paginates_when_exceeding_telegraph_limit():
     assert len(pages) >= 2
     for p in pages:
         assert len(json.dumps(p, ensure_ascii=False).encode("utf-8")) <= TELEGRAPH_CONTENT_LIMIT
+
+
+def test_settings_loads_env_example_and_empty_list_fields(tmp_path):
+    """回归：cp .env.example .env 与空列表字段不应导致 pydantic-settings 启动崩溃。"""
+    from pathlib import Path
+    from app.core.config import Settings
+
+    env_example = Path(__file__).resolve().parent.parent / ".env.example"
+    s = Settings(_env_file=str(env_example))
+    assert s.EMAIL_TO == []
+    assert s.API_KEYS == ["your_api_key_here"]
+
+    empty_env = tmp_path / ".env"
+    empty_env.write_text(
+        "EMAIL_TO=\nTELEGRAM_ALLOWED_CHAT_IDS=\nALLOWED_PRIVATE_HOSTS=a.local,b.local\nAPI_KEYS=\n",
+        encoding="utf-8",
+    )
+    s2 = Settings(_env_file=str(empty_env))
+    assert s2.EMAIL_TO == []
+    assert s2.TELEGRAM_ALLOWED_CHAT_IDS == []
+    assert s2.ALLOWED_PRIVATE_HOSTS == ["a.local", "b.local"]
+    assert s2.API_KEYS == []
+

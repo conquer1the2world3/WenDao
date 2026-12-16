@@ -1,6 +1,6 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field, field_validator
-from typing import Optional
+from typing import Optional, Union
 import os
 
 class Settings(BaseSettings):
@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     EMAIL_USERNAME: str = ""
     EMAIL_PASSWORD: str = ""
     EMAIL_FROM: str = ""
-    EMAIL_TO: list[str] = []
+    EMAIL_TO: Union[list[str], str] = []
     EMAIL_IMAP_ENABLED: bool = False
     EMAIL_IMAP_HOST: str = ""
     EMAIL_IMAP_PORT: int = 993
@@ -78,7 +78,7 @@ class Settings(BaseSettings):
     # Telegram配置
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
-    TELEGRAM_ALLOWED_CHAT_IDS: list[str] = []
+    TELEGRAM_ALLOWED_CHAT_IDS: Union[list[str], str] = []
 
     # Telegraph配置（留空时自动创建并缓存在 Redis 中复用）
     TELEGRAPH_ACCESS_TOKEN: str = ""
@@ -122,10 +122,10 @@ class Settings(BaseSettings):
 
     # 安全配置
     API_KEY_HEADER: str = "X-API-Key"
-    API_KEYS: list = []  # 允许的API密钥列表
-    ALLOWED_PRIVATE_HOSTS: list[str] = []  # 显式信任的自建内网域名/IP（SSRF白名单）
+    API_KEYS: Union[list[str], str] = []  # 允许的API密钥列表
+    ALLOWED_PRIVATE_HOSTS: Union[list[str], str] = []  # 显式信任的自建内网域名/IP（SSRF白名单）
 
-    @field_validator("TELEGRAM_ALLOWED_CHAT_IDS", "ALLOWED_PRIVATE_HOSTS", "EMAIL_TO", mode="before")
+    @field_validator("TELEGRAM_ALLOWED_CHAT_IDS", "ALLOWED_PRIVATE_HOSTS", "EMAIL_TO", "API_KEYS", mode="before")
     @classmethod
     def _parse_str_list(cls, v):
         if v is None or v == "":
