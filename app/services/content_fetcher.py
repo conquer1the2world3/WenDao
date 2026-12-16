@@ -36,11 +36,32 @@ FOLO_VIEW_MAP = {
 }
 
 _NON_IMAGE_EXT_RE = re.compile(r"\.(mp4|mov|m4v|webm|mkv|avi|flv|mp3|m4a|aac|ogg|wav|flac|opus)(\?|#|$)", re.I)
-_TG_CDN_RE = re.compile(r"^https://cdn\d*\.telesco\.pe/file/", re.I)
+_TG_CDN_RE = re.compile(r"^https?://cdn\d*\.telesco\.pe/file/", re.I)
+_TG_CDN_INLINE_RE = re.compile(r"https?://cdn\d*\.telesco\.pe/file/[^\s\"'<>)]+", re.I)
 _TG_POST_RE = re.compile(r"^https://t\.me/([A-Za-z0-9_]+)/(\d+)", re.I)
 _TG_PHOTO_RE = re.compile(
     r"tgme_widget_message_photo[^>]*background-image:url\('(https://cdn\d*\.telesco\.pe/file/[^']+)'\)"
 )
+_TG_MSG_SPLIT_RE = re.compile(r'(?=<div class="tgme_widget_message[ "])')
+_TG_CDN_BROKEN_STATUS = {403, 404, 410}
+
+
+def is_tg_cdn_image_url(url: str) -> bool:
+    return bool(url and _TG_CDN_RE.match(url.strip()))
+
+
+def rewrite_tg_cdn_image_url(url: str, proxy_template: Optional[str] = None) -> str:
+    """将易过期且国内不可达的 Telegram CDN (cdn*.telesco.pe) 图床地址通过代理缓存重写。"""
+    src = (url or "").strip()
+    if not src or not is_tg_cdn_image_url(src):
+        return src
+    tpl = settings.TG_IMAGE_PROXY_TEMPLATE if proxy_template is None else proxy_template
+    if not tpl:
+        return src
+    from urllib.parse import quote
+    return tpl.format(url=quote(src, safe=""))
+# 文章正文 HTML 上限：Telegraph 页面总上限 64KB，留足余量给节点 JSON
+FOLO_ARTICLE_HTML_LIMIT = 200_000
 
 
 def html_to_text(html_content: str) -> str:
@@ -59,23 +80,52 @@ def html_to_text(html_content: str) -> str:
     return text.strip()
 
 
-def pick_folo_image(media: list) -> str:
-    """从 Folo media 列表挑一张能渲染的图片，跳过视频/音频"""
+def pick_folo_images(media: list) -> list:
+    """从 Folo media 列表挑出所有能渲染的图片，跳过视频/音频（视频取封面）
+
+    Telegram 相册贴文会带多张 photo，只取第一张会导致「明明好几张只显示一张」。
+    """
+    images: list = []
     for m in (media or []):
         if not isinstance(m, dict):
             continue
         mtype = (m.get("type") or "").lower()
         url = m.get("url") or ""
         if mtype == "photo":
-            return url
-        if mtype == "video":
-            poster = m.get("preview_image_url") or ""
-            if poster.startswith("http"):
-                return poster
+            candidate = url
+        elif mtype == "video":
+            candidate = m.get("preview_image_url") or ""
+            if not candidate.startswith("http"):
+                continue
+        else:
+            if not url or _NON_IMAGE_EXT_RE.search(url):
+                continue
+            candidate = url
+        if candidate and candidate not in images:
+            images.append(candidate)
+    return images
+
+
+def extract_telegram_post_images(page_html: str, channel: str, post_id: str) -> list:
+    """只从 t.me/s/<channel>/<post_id> 页面里提取「目标消息」的图片。
+
+    t.me/s 预览页会带出前后约 20 条消息，直接在整页里 search 第一张图，
+    会把相邻消息的图片算到当前条目上（多篇新闻共用同一张错图）。
+    这里按消息块切分，只保留 data-post 精确匹配的那一块，并保留相册的全部图片。
+    """
+    if not page_html:
+        return []
+    marker = f'data-post="{channel}/{post_id}"'
+    for block in _TG_MSG_SPLIT_RE.split(page_html):
+        if marker not in block:
             continue
-        if url and not _NON_IMAGE_EXT_RE.search(url):
-            return url
-    return ""
+        images: list = []
+        for match in _TG_PHOTO_RE.finditer(block):
+            url = match.group(1)
+            if url not in images:
+                images.append(url)
+        return images
+    return []
 
 def normalize_folo_view(view: Any) -> int:
     if view is None:
@@ -154,50 +204,82 @@ class ContentFetcher:
         """修复 Telegram CDN 失效的图片地址
 
         Telegram 的 file URL 会轮换，Folo 存的是旧地址，推送时直接裂图。
-        先 HEAD 校验，失效的再抓原文预览页取新的 URL，取不到就置空避免裂图。
+        先 HEAD 校验，失效的再抓该条消息自己的预览页取新 URL。
+
+        注意：t.me/s 预览页包含前后约 20 条消息，必须按 data-post 定位目标消息块，
+        否则会把相邻新闻的图片错挂到本条（多篇内容共用同一张错图）。
         """
         targets = []
         for it in items:
-            url = it.get("image") or ""
-            if not _TG_CDN_RE.match(url):
+            images = it.get("images")
+            if images is None:
+                legacy = it.get("image") or ""
+                images = [legacy] if legacy else []
+            cdn_images = [u for u in images if _TG_CDN_RE.match(u or "")]
+            html_cdn = _TG_CDN_INLINE_RE.findall(it.get("content_html") or "")
+            for u in html_cdn:
+                if u not in cdn_images:
+                    cdn_images.append(u)
+            if not cdn_images:
                 continue
             m = _TG_POST_RE.match(it.get("url") or "")
             if m:
-                targets.append((it, url, m.group(1), m.group(2)))
+                targets.append((it, cdn_images, m.group(1), m.group(2)))
         if not targets:
             return 0
 
         sem = asyncio.Semaphore(8)
         fixed = 0
 
-        async def handle(it, url, channel, post_id):
+        async def handle(it, cdn_images, channel, post_id):
             nonlocal fixed
             async with sem:
-                try:
-                    resp = await session.head(
-                        url, timeout=aiohttp.ClientTimeout(total=15),
-                        proxy=settings.PROXY_URL, allow_redirects=True,
-                    )
-                    if resp.status != 404:
-                        return
-                except Exception:
+                broken = False
+                for url in cdn_images:
+                    try:
+                        resp = await session.head(
+                            url, timeout=aiohttp.ClientTimeout(total=12),
+                            proxy=settings.PROXY_URL, allow_redirects=True,
+                        )
+                        if resp.status != 200:
+                            broken = True
+                            break
+                    except Exception:
+                        # HEAD 异常/超时同样触发 t.me/s 刷新，避免把不可达旧链接带进 Telegraph
+                        broken = True
+                        break
+                if not broken:
                     return
-                found = None
+                fresh: list = []
                 try:
                     page = await session.get(
                         f"https://t.me/s/{channel}/{post_id}",
                         timeout=aiohttp.ClientTimeout(total=20),
                         proxy=settings.PROXY_URL,
                     )
-                    found = _TG_PHOTO_RE.search(await page.text())
+                    fresh = extract_telegram_post_images(await page.text(), channel, post_id)
                 except Exception:
-                    found = None
-                if found:
-                    it["image"] = found.group(1)
-                    it["image_refreshed"] = True
+                    fresh = []
+                if fresh:
+                    it["images"] = fresh
+                    it["image"] = fresh[0]
+                    if it.get("content_html") and cdn_images:
+                        html_body = it["content_html"]
+                        for idx, old_u in enumerate(cdn_images):
+                            replacement = fresh[idx] if idx < len(fresh) else fresh[0]
+                            html_body = html_body.replace(old_u, replacement)
+                        it["content_html"] = html_body
                     fixed += 1
                 else:
+                    # 目标消息本身没有图（或取不到）→ 宁可无图，也不挂别条新闻的图
+                    it["images"] = []
                     it["image"] = ""
+                    if it.get("content_html") and cdn_images:
+                        html_body = it["content_html"]
+                        for old_u in cdn_images:
+                            html_body = html_body.replace(old_u, "")
+                        it["content_html"] = html_body
+                it["image_refreshed"] = True
 
         async with _create_session() as session:
             await asyncio.gather(*[handle(*t) for t in targets], return_exceptions=True)
@@ -323,12 +405,17 @@ class ContentFetcher:
                     if not title:
                         continue
                     entry_url = entry_data.get("url", "")
-                    summary = html_to_text(entry_data.get("content") or "")
+                    raw_content = entry_data.get("content") or ""
+                    summary = html_to_text(raw_content)
                     if not summary:
                         summary = entry_data.get("description", "") or entry_data.get("summary") or ""
+                    content_html = ""
+                    if folo_view == 0 and raw_content:
+                        content_html = raw_content[:FOLO_ARTICLE_HTML_LIMIT]
                     author = entry_data.get("author", "") or feed_data.get("title", "")
                     feed_title = feed_data.get("title", "")
-                    image = pick_folo_image(entry_data.get("media"))
+                    images = pick_folo_images(entry_data.get("media"))
+                    image = images[0] if images else ""
                     entry_id = entry_data.get("id", "")
                     audio_url = ""
                     for att in (entry_data.get("attachments") or []):
@@ -358,6 +445,8 @@ class ContentFetcher:
                         "feed_title": feed_title,
                         "summary": summary,
                         "image": image,
+                        "images": images,
+                        "content_html": content_html,
                         "audio_url": audio_url,
                         "published_at": entry_data.get("publishedAt", ""),
                     })
@@ -603,9 +692,12 @@ def set_lingowhale_credentials(
 
 
 def _persist_credentials_to_env(updated_keys: Dict[str, str]) -> None:
-    """把更新过的 key 写入 .env (保留其他键)"""
+    """把更新过的 key 原子写入 .env (保留其他键，防止中断写坏文件)"""
     import os
-    env_path = ".env"
+    import tempfile
+
+    env_path = os.path.abspath(".env")
+    env_dir = os.path.dirname(env_path) or "."
     real_values = {k: getattr(settings, k) for k in updated_keys.keys() if hasattr(settings, k)}
     lines: list = []
     if os.path.exists(env_path):
@@ -627,8 +719,28 @@ def _persist_credentials_to_env(updated_keys: Dict[str, str]) -> None:
             continue
         quoted = f'"{val}"' if (val and any(c in val for c in [" ", "#"])) else val
         new_lines.append(f"{key}={quoted}\n")
-    with open(env_path, "w", encoding="utf-8") as f:
-        f.writelines(new_lines)
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=env_dir, prefix=".env.", suffix=".tmp", delete=False
+        ) as tf:
+            tmp_path = tf.name
+            tf.writelines(new_lines)
+            tf.flush()
+            os.fsync(tf.fileno())
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, env_path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 class LingowhaleAPIError(Exception):
@@ -843,6 +955,7 @@ def _build_lingowhale_theme_groups(inner: Dict[str, Any], daily_id: str = "") ->
                     "content": body,
                     "image": image,
                     "entry_id": entry_id,
+                    "entry_type": e.get("entry_type"),
                     "url": entry_url,
                 })
         if entries:
@@ -979,6 +1092,114 @@ async def fetch_lingowhale_daily_detail(daily_id: str) -> Dict[str, Any]:
         return {"success": False, "error": str(e), "data": None}
 
 
+async def fetch_lingowhale_entry_detail(entry_id: str) -> Dict[str, Any]:
+    """抓取语鲸单篇文章完整正文与原文链接 (POST /lingowhale/v1/entry_detail/get)"""
+    token = settings.LINGOWHALE_TOKEN
+    if not token or not entry_id or not settings.LINGOWHALE_B_ID:
+        return {"success": False, "error": "语鲸凭证或 entry_id 缺失", "data": None}
+    try:
+        url = f"{settings.LINGOWHALE_API_URL.rstrip('/')}/entry_detail/get"
+        headers = _build_lingowhale_auth_headers()
+        async with _create_session() as session:
+            async with session.post(
+                url,
+                params={"entry_id": entry_id},
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=15),
+                proxy=settings.PROXY_URL,
+            ) as resp:
+                if resp.status != 200:
+                    return {"success": False, "error": f"HTTP {resp.status}", "data": None}
+                raw = json.loads(await resp.text())
+        data = _check_lingowhale_response(raw)
+        res = data.get("resource") or {}
+        if not isinstance(res, dict):
+            return {"success": False, "error": "缺少 resource 字段", "data": None}
+        author_obj = res.get("author") or {}
+        author_name = author_obj.get("name", "") if isinstance(author_obj, dict) else str(author_obj or "")
+        multimedia = res.get("multimedia") or {}
+        surface_img = multimedia.get("surface_img", "") if isinstance(multimedia, dict) else ""
+        viewpoints = res.get("viewpoint") or []
+        if not isinstance(viewpoints, list):
+            viewpoints = []
+        return {
+            "success": True,
+            "data": {
+                "entry_id": res.get("entry_id") or entry_id,
+                "title": (res.get("title") or "").strip(),
+                "orig_url": (res.get("orig_url") or "").strip(),
+                "author": author_name.strip(),
+                "full_content": (res.get("content") or "").strip(),
+                "content_html": (res.get("html") or "")[:FOLO_ARTICLE_HTML_LIMIT],
+                "viewpoints": [str(v).strip() for v in viewpoints if str(v).strip()],
+                "image": surface_img.strip(),
+            },
+        }
+    except Exception as e:
+        logger.debug(f"抓取语鲸单篇详情失败 ({entry_id}): {e}")
+        return {"success": False, "error": str(e), "data": None}
+
+
+async def enrich_lingowhale_items_fulltext(
+    items: list,
+    *,
+    max_entries: int = 40,
+    concurrency: int = 5,
+) -> int:
+    """并发为语鲸日报 theme_groups 中的单篇文章补齐全文、HTML 与真实原文链接。"""
+    targets: list = []
+    for daily in items or []:
+        for grp in daily.get("theme_groups") or []:
+            for e in grp.get("entries") or []:
+                eid = (e.get("entry_id") or "").strip()
+                # entry_type == 53 为多篇聚合话题卡片，无单篇 entry_detail
+                if not eid or e.get("entry_type") == 53:
+                    continue
+                targets.append(e)
+                if len(targets) >= max_entries:
+                    break
+            if len(targets) >= max_entries:
+                break
+        if len(targets) >= max_entries:
+            break
+
+    if not targets:
+        return 0
+
+    sem = asyncio.Semaphore(max(1, concurrency))
+    fetched = 0
+
+    async def _fill_one(entry: Dict[str, Any]) -> None:
+        nonlocal fetched
+        async with sem:
+            detail = await fetch_lingowhale_entry_detail(entry["entry_id"])
+        if not detail.get("success") or not detail.get("data"):
+            return
+        d = detail["data"]
+        if d.get("full_content"):
+            entry["full_content"] = d["full_content"]
+        if d.get("content_html"):
+            entry["content_html"] = d["content_html"]
+        if d.get("orig_url"):
+            entry["orig_url"] = d["orig_url"]
+        if d.get("title") and not entry.get("full_title"):
+            entry["full_title"] = d["title"]
+        if d.get("author") and not entry.get("source"):
+            entry["source"] = d["author"]
+        elif d.get("author"):
+            entry["author"] = d["author"]
+        if d.get("viewpoints"):
+            entry["viewpoints"] = d["viewpoints"]
+        if d.get("image") and not entry.get("image"):
+            entry["image"] = d["image"]
+        fetched += 1
+
+    await asyncio.gather(*[_fill_one(e) for e in targets], return_exceptions=True)
+    if fetched:
+        logger.info(f"语鲸全文补齐完成: {fetched}/{len(targets)} 篇")
+    return fetched
+
+
 def check_lingowhale_token_expiration() -> Dict[str, Any]:
     """检查语鲸 token 过期状态"""
     import time
@@ -1085,17 +1306,26 @@ def _strip_html(text: str, max_len: int = 500) -> str:
     return s
 
 
-def _parse_rss_xml(raw: bytes, limit: int) -> Dict[str, Any]:
-    """feedparser 解析（同步操作，调用方放到线程池执行）"""
+def _parse_rss_xml(
+    raw: bytes,
+    limit: int,
+    response_headers: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """feedparser 解析（同步操作，调用方放到线程池执行，传入 HTTP 响应头以准确识别编码）"""
     import feedparser
-    parsed = feedparser.parse(raw)
+    if response_headers:
+        parsed = feedparser.parse(raw, response_headers=response_headers)
+    else:
+        parsed = feedparser.parse(raw)
     feed_title = (parsed.feed.get("title") or "").strip()
     items = []
     for entry in parsed.entries[:limit]:
+        link = (entry.get("link") or "").strip()
         items.append({
             "id": _rss_entry_id(entry),
             "title": (entry.get("title") or "").strip(),
-            "link": (entry.get("link") or "").strip(),
+            "link": link,
+            "url": link,
             "published": (entry.get("published") or entry.get("updated") or "").strip(),
             "author": (entry.get("author") or "").strip(),
             "summary": _strip_html(entry.get("summary") or entry.get("description") or ""),
@@ -1108,12 +1338,77 @@ def _parse_rss_xml(raw: bytes, limit: int) -> Dict[str, Any]:
     }
 
 
+_RSS_GLOBAL_SLOTS: Optional[asyncio.Semaphore] = None
+_RSS_HOST_LOCKS: Dict[str, asyncio.Lock] = {}
+_RSS_RATE_LIMIT_RETRIES = 3
+
+
+def _get_rss_concurrency_primitives(host: str) -> tuple[asyncio.Lock, asyncio.Semaphore]:
+    global _RSS_GLOBAL_SLOTS
+    if _RSS_GLOBAL_SLOTS is None:
+        _RSS_GLOBAL_SLOTS = asyncio.Semaphore(3)
+    lock = _RSS_HOST_LOCKS.get(host)
+    if lock is None:
+        lock = asyncio.Lock()
+        _RSS_HOST_LOCKS[host] = lock
+    return lock, _RSS_GLOBAL_SLOTS
+
+
+def _parse_retry_after(header_val: Optional[str], attempt: int) -> float:
+    """解析 HTTP 429 Retry-After（支持数字秒与 HTTP-date），上限 60 秒。"""
+    if header_val:
+        raw = header_val.strip()
+        try:
+            return max(0.5, min(float(raw), 60.0))
+        except ValueError:
+            try:
+                from email.utils import parsedate_to_datetime
+                from datetime import datetime, timezone
+                dt = parsedate_to_datetime(raw)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                delta = (dt - datetime.now(timezone.utc)).total_seconds()
+                return max(0.5, min(delta, 60.0))
+            except Exception:
+                pass
+    return min(15.0 * attempt, 60.0)
+
+
 async def fetch_rss_feed(feed_url: str, limit: int = 10) -> Dict[str, Any]:
     """抓取任意 RSS/Atom 源（含自部署 RSSHub 路由全地址）。
 
-    注意：RSSHub 直连不通，必须走代理（proxy=settings.PROXY_URL），与其他
-    外部 API 调用保持一致。
+    加固策略（借鉴 Horizon RSSScraper）：
+    - SSRF 逐跳校验 + 响应体积上限保护
+    - Per-Host Lock 先于全局 Semaphore 获取，避免单域名 429 退避饿死其他域名
+    - 支持 HTTP 429 Retry-After 重试（数字秒 + HTTP-date）
+    - 传递 response_headers 给 feedparser 提升编码解析准确度
     """
+    from urllib.parse import urlsplit
+    from app.core.url_security import (
+        DEFAULT_MAX_FEED_BYTES,
+        DEFAULT_MAX_REDIRECTS,
+        ResponseTooLargeError,
+        UnsafeURLError,
+        get_allowed_private_hosts,
+        is_redirect_status,
+        redact_url,
+        resolve_redirect_url,
+        validate_public_http_url,
+    )
+
+    allowed_hosts = get_allowed_private_hosts(settings)
+    use_proxy = bool(settings.PROXY_URL)
+    try:
+        current_url = await validate_public_http_url(
+            feed_url, allow_private_hosts=allowed_hosts, via_proxy=use_proxy
+        )
+    except UnsafeURLError as e:
+        logger.warning(f"RSS URL 被安全策略拦截 ({redact_url(feed_url)}): {e}")
+        return {"success": False, "error": f"不安全的 RSS 地址: {e}"}
+
+    host_key = (urlsplit(current_url).hostname or "default").lower()
+    host_lock, global_slots = _get_rss_concurrency_primitives(host_key)
+
     try:
         headers = {
             "User-Agent": (
@@ -1123,17 +1418,70 @@ async def fetch_rss_feed(feed_url: str, limit: int = 10) -> Dict[str, Any]:
             ),
             "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml, */*",
         }
-        async with _create_session() as session:
-            async with session.get(
-                feed_url, headers=headers,
-                timeout=aiohttp.ClientTimeout(total=25), proxy=settings.PROXY_URL,
-            ) as resp:
-                if resp.status != 200:
-                    text = await resp.text()
-                    logger.error(f"RSS 抓取返回非 200: {resp.status}, {text[:200]}")
-                    return {"success": False, "error": f"RSS 抓取失败: HTTP {resp.status}"}
-                raw = await resp.read()
-        parsed = await asyncio.to_thread(_parse_rss_xml, raw, limit)
+        raw: Optional[bytes] = None
+        resp_headers: Dict[str, str] = {}
+
+        async with host_lock, global_slots:
+            async with _create_session() as session:
+                for attempt in range(1, _RSS_RATE_LIMIT_RETRIES + 1):
+                    rate_limited = False
+                    url_cursor = current_url
+                    for hop in range(DEFAULT_MAX_REDIRECTS + 1):
+                        await validate_public_http_url(
+                            url_cursor, allow_private_hosts=allowed_hosts, via_proxy=use_proxy
+                        )
+                        async with session.get(
+                            url_cursor,
+                            headers=headers,
+                            timeout=aiohttp.ClientTimeout(total=25),
+                            proxy=settings.PROXY_URL,
+                            allow_redirects=False,
+                        ) as resp:
+                            if is_redirect_status(resp.status) and resp.headers.get("Location"):
+                                if hop == DEFAULT_MAX_REDIRECTS:
+                                    return {"success": False, "error": "RSS 抓取失败: 重定向次数过多"}
+                                url_cursor = resolve_redirect_url(
+                                    url_cursor, resp.headers["Location"]
+                                )
+                                continue
+                            if resp.status == 429 and attempt < _RSS_RATE_LIMIT_RETRIES:
+                                wait_sec = _parse_retry_after(resp.headers.get("Retry-After"), attempt)
+                                logger.warning(
+                                    f"RSS 遭遇 429 限流 ({redact_url(url_cursor)})，等待 {wait_sec:.1f}s 后重试 ({attempt}/{_RSS_RATE_LIMIT_RETRIES})"
+                                )
+                                await asyncio.sleep(wait_sec)
+                                rate_limited = True
+                                break
+                            if resp.status != 200:
+                                text = await resp.text()
+                                logger.error(
+                                    f"RSS 抓取返回非 200 ({redact_url(url_cursor)}): {resp.status}, {text[:200]}"
+                                )
+                                return {"success": False, "error": f"RSS 抓取失败: HTTP {resp.status}"}
+                            content_length = resp.headers.get("Content-Length")
+                            if content_length:
+                                try:
+                                    if int(content_length) > DEFAULT_MAX_FEED_BYTES:
+                                        raise ResponseTooLargeError(
+                                            f"RSS 响应体积超限 ({content_length} > {DEFAULT_MAX_FEED_BYTES})"
+                                        )
+                                except ValueError:
+                                    pass
+                            resp_headers = dict(resp.headers)
+                            buf = bytearray()
+                            async for chunk in resp.content.iter_chunked(65536):
+                                if len(buf) + len(chunk) > DEFAULT_MAX_FEED_BYTES:
+                                    raise ResponseTooLargeError(
+                                        f"RSS 响应体积超过 {DEFAULT_MAX_FEED_BYTES} 字节限制"
+                                    )
+                                buf.extend(chunk)
+                            raw = bytes(buf)
+                            break
+                    if not rate_limited:
+                        break
+        if raw is None:
+            return {"success": False, "error": "RSS 抓取失败: 重定向次数过多"}
+        parsed = await asyncio.to_thread(_parse_rss_xml, raw, limit, resp_headers)
         if not parsed["items"] and parsed["bozo"]:
             return {"success": False, "error": f"RSS 解析失败: {parsed['bozo_error'][:200]}"}
         return {
@@ -1143,6 +1491,9 @@ async def fetch_rss_feed(feed_url: str, limit: int = 10) -> Dict[str, Any]:
             "source": "rss",
             "feed_title": parsed["feed_title"],
         }
+    except (UnsafeURLError, ResponseTooLargeError) as e:
+        logger.warning(f"RSS 安全拦截 ({redact_url(feed_url)}): {e}")
+        return {"success": False, "error": f"RSS 抓取被拦截: {e}"}
     except Exception as e:
-        logger.error(f"RSS 抓取异常 {feed_url[:80]}: {e}")
+        logger.error(f"RSS 抓取异常 {redact_url(feed_url)[:80]}: {e}")
         return {"success": False, "error": f"RSS 抓取异常: {str(e)[:200]}"}

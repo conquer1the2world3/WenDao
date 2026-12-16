@@ -1,0 +1,13 @@
+{
+  "id": "zhihu",
+  "name": "知乎热榜",
+  "description": "知乎全站热榜与社会/科技热点讨论",
+  "sampling": "prefix",
+  "analysis_max_chars": 2000,
+  "enrichment_max_chars": 4000,
+  "blocks": [
+    {"id": "summary", "title": "核心要点", "required": true, "primary": true, "tools": []},
+    {"id": "background", "title": "历史脉络", "required": false, "primary": false, "tools": ["history_search"]},
+    {"id": "impact", "title": "争议与影响", "required": false, "primary": false, "tools": []}
+  ]
+}

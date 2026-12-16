@@ -4,6 +4,7 @@ import logging
 import math
 import re
 from collections import Counter
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiohttp
@@ -11,6 +12,7 @@ import aiohttp
 from app.core.config import settings
 from app.core.redis_client import redis_client
 from app.services.ai_service import AIService
+from app.services.dedup_service import normalize_url
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +194,11 @@ class RAGService:
             embedding = await self._get_embedding(text, task="document")
             if not embedding:
                 return False
+            urls = [
+                normalize_url(str(it.get("url") or it.get("link") or ""))
+                for it in (record.get("items") or [])
+                if isinstance(it, dict) and (it.get("url") or it.get("link"))
+            ]
             self.embeddings[hid] = embedding
             self.metadata[hid] = {
                 "source": record.get("source", ""),
@@ -199,6 +206,7 @@ class RAGService:
                 "created_at": record.get("created_at", ""),
                 "items_count": record.get("items_count", 0),
                 "search_text": text,
+                "urls": [u for u in urls if u][:20],
             }
             if save_to_redis:
                 await redis_client.redis.hset(
@@ -223,9 +231,12 @@ class RAGService:
                 await self.initialize()
                 return
             sample_emb = json.loads(next(iter(raw_embs.values())))
-            qwen3_dim = 4096
-            if len(sample_emb) != qwen3_dim:
-                logger.info(f"旧embedding维度({len(sample_emb)})与当前模型({qwen3_dim})不匹配，重建索引")
+            expected_dim = settings.EMBEDDING_DIM
+            if len(sample_emb) != expected_dim:
+                logger.info(
+                    f"旧embedding维度({len(sample_emb)})与当前模型"
+                    f"({settings.EMBEDDING_MODEL}={expected_dim})不匹配，重建索引"
+                )
                 await redis_client.redis.delete("rag:embeddings", "rag:metadata")
                 await self.initialize()
                 return
@@ -233,12 +244,169 @@ class RAGService:
                 self.embeddings[hid] = json.loads(emb_json)
             for hid, meta_json in raw_meta.items():
                 self.metadata[hid] = json.loads(meta_json)
+            await self.prune_expired_entries()
             self._rebuild_bm25()
             self.initialized = True
             logger.info(f"RAG索引从Redis恢复完成，共 {len(self.embeddings)} 条")
         except Exception as e:
             logger.warning(f"RAG从Redis恢复失败: {e}，将重建索引")
             await self.initialize()
+
+    async def prune_expired_entries(self, max_age_days: int = 90) -> int:
+        """清理已超过历史 TTL（90 天）的孤立 RAG 向量与元数据，防止内存/Redis 泄漏。"""
+        cutoff = datetime.now() - timedelta(days=max_age_days)
+        stale_hids: List[str] = []
+        for hid in list(self.embeddings.keys()):
+            meta = self.metadata.get(hid, {})
+            created_raw = str(meta.get("created_at") or "").strip()
+            if not created_raw:
+                continue
+            try:
+                created_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00")).replace(tzinfo=None)
+                if created_dt < cutoff:
+                    stale_hids.append(hid)
+            except ValueError:
+                continue
+
+        if not stale_hids:
+            return 0
+
+        for hid in stale_hids:
+            self.embeddings.pop(hid, None)
+            self.metadata.pop(hid, None)
+        if redis_client.redis:
+            try:
+                await redis_client.redis.hdel("rag:embeddings", *stale_hids)
+                await redis_client.redis.hdel("rag:metadata", *stale_hids)
+            except Exception as exc:
+                logger.warning(f"清理过期 RAG 索引 Redis 键失败: {exc}")
+        self._bm25_dirty = True
+        logger.info(f"已清理 {len(stale_hids)} 条过期 RAG 索引记录")
+        return len(stale_hids)
+
+    def _collect_hybrid_candidates(
+        self,
+        question: str,
+        q_emb: Optional[List[float]],
+        top_k: int,
+    ) -> List[Tuple[float, str, float, float]]:
+        """双路独立召回（向量 Top-N ∪ BM25 Top-N）+ 混合打分 + Source Boost。"""
+        candidate_count = max(30, top_k * 4)
+
+        cos_map: Dict[str, float] = {}
+        cos_top_hids: List[str] = []
+        if q_emb:
+            cos_scored: List[Tuple[float, str]] = []
+            for hid, emb in self.embeddings.items():
+                sc = cosine_similarity(q_emb, emb)
+                cos_map[hid] = sc
+                cos_scored.append((sc, hid))
+            cos_scored.sort(key=lambda x: x[0], reverse=True)
+            cos_top_hids = [hid for _, hid in cos_scored[:candidate_count]]
+
+        bm25_scores: List[float] = self.bm25.scores(question) if self.bm25 else []
+        max_bm25 = max(bm25_scores) if bm25_scores else 0.0
+        bm25_top_hids: List[str] = []
+        if bm25_scores and max_bm25 > 0:
+            idx_to_hid = {idx: hid for hid, idx in self._hid_to_idx.items()}
+            bm25_ranked = sorted(
+                (
+                    (sc, idx_to_hid[idx])
+                    for idx, sc in enumerate(bm25_scores)
+                    if sc > 0 and idx in idx_to_hid
+                ),
+                key=lambda x: x[0],
+                reverse=True,
+            )
+            bm25_top_hids = [hid for _, hid in bm25_ranked[:candidate_count]]
+
+        candidate_hids = list(dict.fromkeys(cos_top_hids + bm25_top_hids))
+        combined: List[Tuple[float, str, float, float]] = []
+
+        for hid in candidate_hids:
+            cos_score = cos_map.get(hid, 0.0)
+            if bm25_scores and max_bm25 > 0:
+                idx = self._hid_to_idx.get(hid)
+                bm25_raw = bm25_scores[idx] if idx is not None and idx < len(bm25_scores) else 0.0
+                bm25_norm = bm25_raw / max_bm25
+            else:
+                bm25_norm = 0.0
+
+            if q_emb:
+                score = HYBRID_ALPHA * cos_score + (1 - HYBRID_ALPHA) * bm25_norm
+            else:
+                score = bm25_norm
+
+            meta = self.metadata.get(hid, {})
+            source = meta.get("source", "")
+            if source:
+                for kw in self.SOURCE_KEYWORDS:
+                    if kw in question and kw in source:
+                        score += SOURCE_BOOST_DELTA
+                        break
+
+            combined.append((score, hid, cos_score, bm25_norm))
+
+        combined.sort(key=lambda x: x[0], reverse=True)
+        return combined
+
+    async def search_for_enrichment(
+        self,
+        query: str,
+        *,
+        exclude_url: str = "",
+        days: int = 90,
+        top_k: int = 3,
+        use_vector: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """将历史推送索引包装为 Pass-2 富化阶段的 history_search 工具。
+
+        - 默认走零额外延迟的本地 BM25 双语检索（use_vector=True 时融合向量）
+        - 严格排除当前条目 URL，限定回溯天数，返回带明确日期溯源的最多 top_k 条结果
+        """
+        if not query or not query.strip():
+            return []
+        if not self.metadata:
+            return []
+        if self._bm25_dirty or self.bm25 is None:
+            self._rebuild_bm25()
+            self._bm25_dirty = False
+
+        q_emb = await self._get_embedding(query, task="query") if (use_vector and self.embeddings) else None
+        combined = self._collect_hybrid_candidates(query, q_emb, top_k=max(top_k * 3, 10))
+        norm_exclude = normalize_url(exclude_url) if exclude_url else ""
+        cutoff = datetime.now() - timedelta(days=max(1, min(int(days), 365)))
+
+        results: List[Dict[str, Any]] = []
+        for score, hid, _, _ in combined:
+            if score <= 0:
+                continue
+            meta = self.metadata.get(hid, {})
+            created_raw = str(meta.get("created_at") or "").strip()
+            if created_raw:
+                try:
+                    dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00")).replace(tzinfo=None)
+                    if dt < cutoff:
+                        continue
+                except ValueError:
+                    pass
+            if norm_exclude:
+                hist_urls = meta.get("urls") or []
+                if norm_exclude in hist_urls:
+                    continue
+            snippet = str(meta.get("ai_summary") or meta.get("search_text") or "").strip()[:500]
+            if not snippet:
+                continue
+            results.append({
+                "history_id": hid,
+                "date": created_raw[:10] if created_raw else "未知日期",
+                "source": meta.get("source", "历史推送"),
+                "snippet": snippet,
+                "score": round(score, 4),
+            })
+            if len(results) >= top_k:
+                break
+        return results
 
     async def query(
         self,
@@ -262,57 +430,19 @@ class RAGService:
             self._rebuild_bm25()
             self._bm25_dirty = False
 
-        # 1. 为问题生成 embedding
+        # 1. 为问题生成 embedding（向量不可用时自动降级纯 BM25 检索）
         q_emb = await self._get_embedding(question, task="query")
-        if not q_emb:
+        if not q_emb and not self.bm25:
             return {
                 "answer": "无法为问题生成向量，请稍后重试。",
                 "sources": [],
                 "tokens_used": 0,
             }
 
-        # 2. 余弦相似度（全量）
-        cos_scored: List[Tuple[float, str]] = []
-        for hid, emb in self.embeddings.items():
-            score = cosine_similarity(q_emb, emb)
-            cos_scored.append((score, hid))
-        cos_scored.sort(key=lambda x: x[0], reverse=True)
-
-        # 取 top N 候选供融合重排序
-        candidate_count = max(30, top_k * 4)
-        candidates = cos_scored[:candidate_count]
-
-        # 3. BM25 分数
-        bm25_scores: List[float] = self.bm25.scores(question) if self.bm25 else []
-
-        # 4. 融合打分
-        combined: List[Tuple[float, str, float, float]] = []  # (combined, hid, cos_score, bm25_score)
-        max_bm25 = max(bm25_scores) if bm25_scores else 0.0
-
-        for cos_score, hid in candidates:
-            # 归一化 BM25
-            if bm25_scores and max_bm25 > 0:
-                idx = self._hid_to_idx.get(hid)
-                bm25_raw = bm25_scores[idx] if idx is not None and idx < len(bm25_scores) else 0.0
-                bm25_norm = bm25_raw / max_bm25
-            else:
-                bm25_norm = 0.0
-
-            score = HYBRID_ALPHA * cos_score + (1 - HYBRID_ALPHA) * bm25_norm
-
-            # 5. Source boosting: 如果查询关键词出现在来源名中，额外加分
-            meta = self.metadata.get(hid, {})
-            source = meta.get("source", "")
-            if source:
-                for kw in self.SOURCE_KEYWORDS:
-                    if kw in question and kw in source:
-                        score += SOURCE_BOOST_DELTA
-                        break
-
-            combined.append((score, hid, cos_score, bm25_norm))
+        # 2-5. 双路独立召回 + 融合打分 + Source Boost
+        combined = self._collect_hybrid_candidates(question, q_emb, top_k=top_k)
 
         # 6. 排序 + 阈值过滤
-        combined.sort(key=lambda x: x[0], reverse=True)
         passed = [c for c in combined if c[0] >= score_threshold][:top_k]
 
         # 7. 构建 LLM 上下文
@@ -377,18 +507,16 @@ class RAGService:
         if ai_summary:
             parts.append(ai_summary)
 
-        # 取 top 3 items 标题（关键词最密集的部分）
-        # 跳过过短的标题（如 "今日日报已送达" 这种无信息的）
-        for item in items[:3]:
-            title = item.get("title", "").strip()
+        # 纳入最多 10 条条目标题与精简摘要，提高专有名词与细节召回
+        for item in items[:10]:
+            if not isinstance(item, dict):
+                continue
+            title = str(item.get("title") or "").strip()
+            summary = str(item.get("ai_item_summary") or item.get("summary") or "").strip()
             if title and len(title) >= 4:
-                parts.append(title)
-
-        # 若没有 AI 摘要，补足更多 items
-        if not ai_summary:
-            for item in items[3:7]:
-                title = item.get("title", "").strip()
-                if title and len(title) >= 4:
+                if summary:
+                    parts.append(f"{title}：{summary[:100]}")
+                else:
                     parts.append(title)
 
         return "\n".join(parts)
@@ -401,9 +529,12 @@ class RAGService:
             return
         corpus: List[str] = []
         self._hid_to_idx = {}
-        for i, hid in enumerate(self.embeddings.keys()):
+        ordered_hids = list(self.embeddings.keys()) if self.embeddings else list(self.metadata.keys())
+        for hid in self.metadata.keys():
+            if hid not in self._hid_to_idx and hid not in ordered_hids:
+                ordered_hids.append(hid)
+        for i, hid in enumerate(ordered_hids):
             meta = self.metadata.get(hid, {})
-            # 优先使用存储的 search_text，否则用字段拼接
             text = (
                 meta.get("search_text", "")
                 or meta.get("ai_summary", "")
@@ -426,7 +557,7 @@ class RAGService:
             elif base.endswith("/v1/"):
                 base = base[:-4]
             url = f"{base}/api/embeddings"
-            embed_model = "qwen3-embedding:8b"
+            embed_model = settings.EMBEDDING_MODEL
             prefix = "search_query: " if task == "query" else "search_document: "
             payload = {"model": embed_model, "prompt": f"{prefix}{text}"}
             async with aiohttp.ClientSession() as session:

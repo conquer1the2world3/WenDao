@@ -19,13 +19,31 @@ class Settings(BaseSettings):
     HOST: str = "0.0.0.0"
     PORT: int = 8000
 
-    # OpenAI配置
+    # OpenAI配置（默认/通用主模型，如本地 Ollama qwen3.5:9b）
     OPENAI_API_KEY: str = ""
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
     OPENAI_MODEL: str = "gpt-3.5-turbo"
     OPENAI_MAX_TOKENS: int = 500
     OPENAI_TEMPERATURE: float = 0.7
     OLLAMA_THINK: bool = True
+
+    # Pass-1 轻量评分模型配置（留空自动回退到 OPENAI_*；推荐 Ollama qwen3.5:9b + think=false）
+    SCORING_API_KEY: str = ""
+    SCORING_BASE_URL: str = ""
+    SCORING_MODEL: str = ""
+    SCORING_THINK: bool = False
+    SCORING_CONCURRENCY: int = 2
+
+    # Pass-2 深度摘要/富化大模型配置（留空自动回退到 OPENAI_*；推荐本地高速 MoE 如 qwen4-35b-a3b @ 127.0.0.1:8090/v1）
+    ENRICH_API_KEY: str = ""
+    ENRICH_BASE_URL: str = ""
+    ENRICH_MODEL: str = ""
+    ENRICH_MAX_CONTEXT_CHARS: int = 32000
+
+    # RAG 向量模型（Ollama /api/embeddings）。修改模型后需同步调整 EMBEDDING_DIM，
+    # 维度不匹配时启动会自动清空 rag:embeddings 并重建索引。
+    EMBEDDING_MODEL: str = "qwen3-embedding:8b"
+    EMBEDDING_DIM: int = 4096
 
     # Redis配置
     REDIS_HOST: str = "localhost"
@@ -38,14 +56,34 @@ class Settings(BaseSettings):
     # 任务调度配置
     SCHEDULER_INTERVAL_MINUTES: float = 5  # 检查订阅状态的间隔（分钟）
     MAX_RETRY_COUNT: int = 3  # 最大重试次数
+    SUBSCRIPTION_CONCURRENCY: int = 2  # 队列有界并发数（防止慢任务如音频转写阻塞其他订阅）
+    NOTIFICATION_MAX_RETRIES: int = 3  # 通知发送失败重试次数
 
     # Webhook配置
     WEBHOOK_TIMEOUT: int = 10  # 超时时间（秒）
     DEFAULT_WEBHOOK_URL: Optional[str] = None
+    WEBHOOK_PLATFORM: str = "generic"  # generic / feishu / lark / dingtalk / slack / discord
+
+    # 邮件通知与 IMAP 自治订阅配置（可选，默认关闭）
+    EMAIL_SMTP_HOST: str = ""
+    EMAIL_SMTP_PORT: int = 465
+    EMAIL_USERNAME: str = ""
+    EMAIL_PASSWORD: str = ""
+    EMAIL_FROM: str = ""
+    EMAIL_TO: list[str] = []
+    EMAIL_IMAP_ENABLED: bool = False
+    EMAIL_IMAP_HOST: str = ""
+    EMAIL_IMAP_PORT: int = 993
 
     # Telegram配置
     TELEGRAM_BOT_TOKEN: str = ""
     TELEGRAM_CHAT_ID: str = ""
+    TELEGRAM_ALLOWED_CHAT_IDS: list[str] = []
+
+    # Telegraph配置（留空时自动创建并缓存在 Redis 中复用）
+    TELEGRAPH_ACCESS_TOKEN: str = ""
+    # Telegram CDN (cdn*.telesco.pe) 图片代理模板：解决 tg CDN 短期过期 404 及国内不可达问题（留空则直连原链接）
+    TG_IMAGE_PROXY_TEMPLATE: str = "https://wsrv.nl/?url={url}&maxage=31d"
 
     # Folo 数据源配置
     FOLO_API_URL: str = "https://api.folo.is"
@@ -85,6 +123,18 @@ class Settings(BaseSettings):
     # 安全配置
     API_KEY_HEADER: str = "X-API-Key"
     API_KEYS: list = []  # 允许的API密钥列表
+    ALLOWED_PRIVATE_HOSTS: list[str] = []  # 显式信任的自建内网域名/IP（SSRF白名单）
+
+    @field_validator("TELEGRAM_ALLOWED_CHAT_IDS", "ALLOWED_PRIVATE_HOSTS", "EMAIL_TO", mode="before")
+    @classmethod
+    def _parse_str_list(cls, v):
+        if v is None or v == "":
+            return []
+        if isinstance(v, str):
+            return [item.strip() for item in v.split(",") if item.strip()]
+        if isinstance(v, list):
+            return [str(item).strip() for item in v if str(item).strip()]
+        return v
 
 # 创建全局配置实例
 settings = Settings()

@@ -1,0 +1,13 @@
+{
+  "id": "folo-article",
+  "name": "Folo 深度长文",
+  "description": "Folo 文章视图订阅的深度博客、专栏与长篇技术/商业分析",
+  "sampling": "head-middle-tail",
+  "analysis_max_chars": 6000,
+  "enrichment_max_chars": 16000,
+  "blocks": [
+    {"id": "summary", "title": "文章精要", "required": true, "primary": true, "tools": []},
+    {"id": "background", "title": "关联历史", "required": false, "primary": false, "tools": ["history_search"]},
+    {"id": "takeaway", "title": "关键启发", "required": false, "primary": false, "tools": []}
+  ]
+}

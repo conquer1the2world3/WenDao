@@ -1,6 +1,7 @@
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 import logging
 
+from app.api.auth import require_api_key
 from app.core.redis_client import redis_client
 from app.schemas.history import HistoryItem, HistoryListResponse
 
@@ -14,6 +15,7 @@ async def list_history(
     page_size: int = Query(20, ge=1, le=100, description="每页大小"),
     subscription_id: str = Query("", description="按订阅ID筛选"),
     source: str = Query("", description="按来源筛选"),
+    _=Depends(require_api_key),
 ):
     try:
         if subscription_id:
@@ -53,7 +55,7 @@ async def list_history(
 
 
 @router.get("/{history_id}", response_model=HistoryItem)
-async def get_history(history_id: str):
+async def get_history(history_id: str, _=Depends(require_api_key)):
     raw = await redis_client.get_history_item(history_id)
     if not raw:
         raise HTTPException(

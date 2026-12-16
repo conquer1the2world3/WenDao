@@ -1,0 +1,13 @@
+{
+  "id": "rss-tech",
+  "name": "科技与工程 RSS",
+  "description": "技术博客、AI/开源发布、科技资讯 RSS 源",
+  "sampling": "head-middle-tail",
+  "analysis_max_chars": 4000,
+  "enrichment_max_chars": 12000,
+  "blocks": [
+    {"id": "summary", "title": "核心摘要", "required": true, "primary": true, "tools": []},
+    {"id": "background", "title": "历史背景", "required": false, "primary": false, "tools": ["history_search"]},
+    {"id": "impact", "title": "技术价值与影响", "required": false, "primary": false, "tools": []}
+  ]
+}

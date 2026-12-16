@@ -8,6 +8,7 @@ from app.core.config import settings
 from app.models.subscription import Subscription, SubscriptionStatus
 from app.services.content_fetcher import (
     ContentFetcher,
+    enrich_lingowhale_items_fulltext,
     fetch_lingowhale_daily,
     fetch_lingowhale_daily_all,
     fetch_lingowhale_daily_detail,
@@ -17,6 +18,7 @@ from app.services.content_fetcher import (
     resolve_rss_feed_url,
 )
 from app.services.audio_transcription import AudioTranscriptionService, AudioTranscriptionError
+from app.services.dedup_service import deduplicate_items_by_url, filter_unseen_items, normalize_url
 
 logger = logging.getLogger(__name__)
 
@@ -156,9 +158,35 @@ class SubscriptionService:
     
     async def _process_zhihu_hotlist(self, data: Dict[str, Any]) -> Dict[str, Any]:
         """处理知乎热榜订阅"""
+        config = data.get("config") or {}
+        subscription_id = data.get("id", "")
         result = await self.content_fetcher.fetch_zhihu_hotlist(limit=20)
         if result.get("success"):
-            items = result.get("items", [])[:10]
+            items = deduplicate_items_by_url(result.get("items", []))
+            if config.get("dedup_seen") and subscription_id:
+                items = await filter_unseen_items(
+                    subscription_id,
+                    items,
+                    key_suffix="zhihu_seen",
+                    id_extractor=lambda it: normalize_url(it.get("url", "")) or it.get("title", ""),
+                    ttl_seconds=7 * 24 * 3600,
+                )
+                if not items:
+                    return {
+                        "success": True,
+                        "needs_notification": False,
+                        "data": {
+                            "source": "知乎热榜",
+                            "total": 0,
+                            "items": [],
+                            "summary": "暂无新热榜话题",
+                        },
+                    }
+            # 若启用评分筛选，保留更多候选供 Pass-1 评分后再截断
+            has_scoring = bool(config.get("enable_scoring")) or (config.get("score_threshold") is not None)
+            if not has_scoring:
+                cap = int(config.get("max_items") or 10)
+                items = items[:cap]
             display_list = [f"{i+1}. {item['title']}" for i, item in enumerate(items)]
             return {
                 "success": True,
@@ -216,6 +244,8 @@ class SubscriptionService:
         )
         if result.get("success"):
             items = result.get("items", [])
+            if view_category != "audio":
+                items = deduplicate_items_by_url(items)
             next_cursor = result.get("next_cursor")
             source_name = data.get("name", "Folo 时间线")
 
@@ -336,6 +366,27 @@ class SubscriptionService:
         except Exception as e:
             logger.warning(f"RSS 去重缓存读取失败: {e}")
         new_items = [it for it in items if it.get("id") and it["id"] not in seen_ids]
+        new_items = deduplicate_items_by_url(new_items)
+
+        # 可选全文抽取（Trafilatura 带进程锁 + 内置 HTMLParser 兜底）
+        if new_items and config.get("extract_full_text"):
+            from app.services.extractors import extract_article_text
+
+            sem = asyncio.Semaphore(3)
+
+            async def _extract_one(it: Dict[str, Any]) -> None:
+                article_url = it.get("url") or it.get("link") or ""
+                if not article_url:
+                    return
+                async with sem:
+                    full_text = await extract_article_text(article_url)
+                if full_text and len(full_text) > len(str(it.get("summary") or "")):
+                    it["content"] = full_text
+                    if len(str(it.get("summary") or "")) < 100:
+                        it["summary"] = full_text[:800]
+
+            await asyncio.gather(*[_extract_one(it) for it in new_items])
+
         try:
             fresh_ids = [it["id"] for it in items if it.get("id")]
             merged = (fresh_ids + [i for i in seen_ids if i not in fresh_ids])[:200]
@@ -385,8 +436,11 @@ class SubscriptionService:
         user_id = config.get("lingowhale_user_id") or None
         requested_limit = int(config.get("lingowhale_limit") or 0)
         include_detail = bool(config.get("include_detail", True))
-        max_pages = int(config.get("lingowhale_max_pages") or 50)
+        max_pages = int(config.get("lingowhale_max_pages") or (1 if requested_limit > 0 else 50))
+        # 未显式指定 lingowhale_detail_max 时按 lingowhale_limit 限流，避免一次性打爆 daily/get 触发 429
         detail_max = int(config.get("lingowhale_detail_max") or 0)
+        if detail_max == 0 and requested_limit > 0:
+            detail_max = max(requested_limit + 2, 3) if config.get("dedup_seen") else requested_limit
         page_size = int(config.get("lingowhale_page_size") or 20)
         per_item_title_max = int(config.get("lingowhale_item_title_max") or 80)
         per_item_content_max = int(config.get("lingowhale_item_content_max") or 200)
@@ -408,8 +462,34 @@ class SubscriptionService:
             }
 
         items = all_result.get("items", [])
+        subscription_id = data.get("id", "")
+        if config.get("dedup_seen") and subscription_id and items:
+            items = await filter_unseen_items(
+                subscription_id,
+                items,
+                key_suffix="lingowhale_seen",
+                id_extractor=lambda it: str(it.get("daily_id") or it.get("title") or ""),
+                ttl_seconds=30 * 24 * 3600,
+            )
+            if not items:
+                return {
+                    "success": True,
+                    "needs_notification": False,
+                    "data": {
+                        "source": data.get("name", "语鲸每日日报"),
+                        "total": 0,
+                        "items": [],
+                        "summary": "暂无新日报",
+                    },
+                }
         if requested_limit and requested_limit > 0:
             items = items[:requested_limit]
+
+        # 默认拉取语鲸单篇文章全文与真实原文链接（语鲸移动端网页体验差，全文直接进 Telegraph）
+        fetch_full_text = bool(config.get("lingowhale_fetch_full_text", True))
+        if fetch_full_text and include_detail and items:
+            max_full_entries = int(config.get("lingowhale_fulltext_max") or 40)
+            await enrich_lingowhale_items_fulltext(items, max_entries=max_full_entries)
 
         # AI 路径需要更多内容来准确分类，放宽截断限制
         item_content_max = 500 if use_ai else per_item_content_max

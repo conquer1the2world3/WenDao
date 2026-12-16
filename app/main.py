@@ -1,9 +1,10 @@
+import asyncio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import logging
 from contextlib import asynccontextmanager
 
-from app.api import subscriptions, webhooks, health, history, rag, lingowhale
+from app.api import subscriptions, webhooks, health, history, rag, lingowhale, runs
 from app.core.config import settings
 from app.core.redis_client import redis_client
 from app.core.scheduler import scheduler
@@ -29,23 +30,32 @@ async def lifespan(app: FastAPI):
     # 连接Redis
     await redis_client.connect()
     logger.info("Redis连接成功")
-    
+
+    # 恢复上次中断遗留在 processing 队列中的订阅任务
+    await redis_client.recover_inflight_subscriptions()
+
     # 启动调度器
     scheduler.start()
     logger.info("任务调度器已启动")
 
-    # 初始化RAG索引（从Redis重建）
-    await rag_service.rebuild_from_redis()
-    
+    # 异步后台恢复/重建 RAG 索引，避免阻塞 FastAPI 启动
+    rag_task = asyncio.create_task(rag_service.rebuild_from_redis())
+
     # 启动 Telegram 轮询服务
     telegram_polling = TelegramPolling()
     await telegram_polling.start()
     logger.info("Telegram 轮询服务已启动")
-    
+
     yield
-    
+
     # 关闭时
     logger.info("正在关闭服务...")
+    if not rag_task.done():
+        rag_task.cancel()
+        try:
+            await rag_task
+        except asyncio.CancelledError:
+            pass
     await telegram_polling.stop()
     logger.info("Telegram 轮询服务已停止")
     await redis_client.disconnect()
@@ -79,6 +89,7 @@ app.include_router(health.router, prefix="/api/v1/health", tags=["健康检查"]
 app.include_router(history.router, prefix="/api/v1/history", tags=["历史记录"])
 app.include_router(rag.router, prefix="/api/v1/rag", tags=["RAG查询"])
 app.include_router(lingowhale.router, prefix="/api/v1/lingowhale", tags=["语鲸"])
+app.include_router(runs.router, prefix="/api/v1/runs", tags=["运行快照"])
 
 @app.get("/")
 async def root():

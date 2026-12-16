@@ -33,7 +33,8 @@ class TestAudioTranscriptionService:
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=None)
 
-        with patch("httpx.AsyncClient", return_value=mock_client):
+        with patch("app.services.audio_transcription.validate_public_http_url", new=AsyncMock(side_effect=lambda u, **kw: u)), \
+             patch("httpx.AsyncClient", return_value=mock_client):
             with pytest.raises(ValueError, match="too large"):
                 await svc.download_audio("http://test/audio.mp3")
 
@@ -53,7 +54,8 @@ class TestAudioTranscriptionService:
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=None)
 
-        with patch("httpx.AsyncClient", return_value=mock_client):
+        with patch("app.services.audio_transcription.validate_public_http_url", new=AsyncMock(side_effect=lambda u, **kw: u)), \
+             patch("httpx.AsyncClient", return_value=mock_client):
             with pytest.raises(ValueError, match="too large"):
                 await svc.download_audio("http://test/audio.mp3")
 

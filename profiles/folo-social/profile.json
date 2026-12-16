@@ -1,0 +1,12 @@
+{
+  "id": "folo-social",
+  "name": "Folo 社媒快讯",
+  "description": "Folo 社交媒体、频道与实时通知动态",
+  "sampling": "prefix",
+  "analysis_max_chars": 2000,
+  "enrichment_max_chars": 4000,
+  "blocks": [
+    {"id": "summary", "title": "快讯要点", "required": true, "primary": true, "tools": []},
+    {"id": "background", "title": "前情提要", "required": false, "primary": false, "tools": ["history_search"]}
+  ]
+}

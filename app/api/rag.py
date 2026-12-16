@@ -1,6 +1,7 @@
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 import logging
 
+from app.api.auth import require_api_key
 from app.schemas.rag import RAGQueryRequest, RAGQueryResponse
 from app.services.rag_service import rag_service
 
@@ -9,7 +10,7 @@ router = APIRouter()
 
 
 @router.post("/query", response_model=RAGQueryResponse)
-async def rag_query(request: RAGQueryRequest):
+async def rag_query(request: RAGQueryRequest, _=Depends(require_api_key)):
     """RAG查询：用自然语言搜索历史推送内容"""
     try:
         result = await rag_service.query(
@@ -31,7 +32,7 @@ async def rag_query(request: RAGQueryRequest):
 
 
 @router.post("/rebuild", response_model=dict)
-async def rag_rebuild():
+async def rag_rebuild(_=Depends(require_api_key)):
     """手动重建RAG索引"""
     try:
         await rag_service.initialize()
@@ -44,7 +45,7 @@ async def rag_rebuild():
 
 
 @router.get("/status", response_model=dict)
-async def rag_status():
+async def rag_status(_=Depends(require_api_key)):
     """查看RAG索引状态"""
     return {
         "initialized": rag_service.initialized,

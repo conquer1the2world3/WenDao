@@ -64,7 +64,7 @@ class TestNotificationService:
     """Test notification flow restructuring."""
 
     def test_notification_keyboard_buttons(self):
-        """Verify _build_inline_keyboard returns only the 换风格 button (view-images removed)."""
+        """Verify _build_inline_keyboard returns 换风格 + 配置 buttons (view-images removed)."""
         svc = NotificationService()
         keyboard = svc._build_inline_keyboard("sub-123", "normal")
 
@@ -72,10 +72,12 @@ class TestNotificationService:
         rows = keyboard["inline_keyboard"]
         assert len(rows) == 1, f"Expected 1 row, got {len(rows)}"
         buttons = rows[0]
-        assert len(buttons) == 1, f"Expected 1 button (change_style only), got {len(buttons)}"
+        assert len(buttons) == 2, f"Expected 2 buttons (change_style + config), got {len(buttons)}"
 
         assert buttons[0]["text"] == "🔄 换风格"
         assert buttons[0]["callback_data"] == "change_style:sub-123:normal"
+        assert buttons[1]["text"] == "⚙️ 配置"
+        assert buttons[1]["callback_data"] == "cfgp:sub-123"
 
         all_cb = [b["callback_data"] for row in rows for b in row]
         assert not any("show_images" in cb for cb in all_cb), "view-images button must be gone"
@@ -139,10 +141,12 @@ class TestTelegramPolling:
         rows = keyboard["inline_keyboard"]
         assert len(rows) == 1, f"Expected 1 row, got {len(rows)}"
         buttons = rows[0]
-        assert len(buttons) == 1, f"Expected 1 button (change_style only), got {len(buttons)}"
+        assert len(buttons) == 2, f"Expected 2 buttons (change_style + config), got {len(buttons)}"
 
         assert buttons[0]["text"] == "🔄 换风格"
         assert buttons[0]["callback_data"] == "change_style:sub-456:detailed"
+        assert buttons[1]["text"] == "⚙️ 配置"
+        assert buttons[1]["callback_data"] == "cfgp:sub-456"
 
         all_cb = [b["callback_data"] for row in rows for b in row]
         assert not any("show_images" in cb for cb in all_cb), "view-images button must be gone"
@@ -190,6 +194,7 @@ class TestTelegramPolling:
         """Verify _handle_update routes change_style to _handle_change_style."""
         polling = TelegramPolling()
         polling.bot_token = "test:token"
+        polling.chat_id = -100456
         polling._session = MagicMock()
 
         with patch.object(polling, "_handle_change_style", new_callable=AsyncMock) as mock_handler, \
@@ -244,7 +249,7 @@ class TestFoloPagination:
 
         rows = keyboard["inline_keyboard"]
         assert len(rows) == 1, f"Expected 1 row for non-folo, got {len(rows)}"
-        assert len(rows[0]) == 1, "Expected 1 standard button (change_style only) for non-folo"
+        assert len(rows[0]) == 2, "Expected 2 standard buttons (change_style + config) for non-folo"
 
     @pytest.mark.asyncio
     async def test_polling_build_keyboard_folo_with_next_page(self):
@@ -266,6 +271,7 @@ class TestFoloPagination:
         """Verify _handle_update routes next_page to _handle_next_page."""
         polling = TelegramPolling()
         polling.bot_token = "test:token"
+        polling.chat_id = -100123
         polling._session = MagicMock()
 
         with patch.object(polling, "_handle_next_page", new_callable=AsyncMock) as mock_handler, \
@@ -423,6 +429,7 @@ class TestFoloNextPageCache:
         }
 
         with patch("app.services.telegram_polling.redis_client", mock_rc), \
+             patch("app.services.telegram_polling.mark_folo_read", new_callable=AsyncMock), \
              patch.object(polling, "_answer_callback", new_callable=AsyncMock), \
              patch.object(polling.content_fetcher, "fetch_folo_timeline", new_callable=AsyncMock, return_value=fetched) as mock_fetch, \
              patch.object(polling.ai_service, "generate_notification_content", new_callable=AsyncMock, return_value={"success": True, "content": "AI says hi"}) as mock_ai, \
@@ -932,6 +939,7 @@ class TestFoloUndoReadDefaults:
         """_handle_update routes 'undo_all' callback_data to _handle_undo_all."""
         polling = TelegramPolling()
         polling.bot_token = "test:token"
+        polling.chat_id = -100123
         polling._session = MagicMock()
 
         with patch.object(polling, "_handle_undo_all", new_callable=AsyncMock) as mock_handler, \

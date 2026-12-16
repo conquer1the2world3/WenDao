@@ -1,0 +1,13 @@
+{
+  "id": "lingowhale",
+  "name": "语鲸每日日报",
+  "description": "语鲸多频道聚合日报与专题资讯",
+  "sampling": "head-middle-tail",
+  "analysis_max_chars": 6000,
+  "enrichment_max_chars": 16000,
+  "blocks": [
+    {"id": "summary", "title": "核心要点", "required": true, "primary": true, "tools": []},
+    {"id": "background", "title": "历史追踪", "required": false, "primary": false, "tools": ["history_search"]},
+    {"id": "impact", "title": "趋势与影响", "required": false, "primary": false, "tools": []}
+  ]
+}

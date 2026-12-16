@@ -1,5 +1,6 @@
 import aiohttp
 import asyncio
+import html
 import logging
 import uuid
 from typing import Dict, Any, Optional
@@ -8,26 +9,83 @@ import json
 
 from app.core.config import settings
 from app.core.redis_client import redis_client, ttl_until_midnight
+from app.core.url_security import (
+    DEFAULT_MAX_REDIRECTS,
+    UnsafeURLError,
+    get_allowed_private_hosts,
+    is_redirect_status,
+    redact_url,
+    resolve_redirect_url,
+    validate_public_http_url,
+)
 from app.services.ai_service import _strip_markdown
+from app.services.email_service import email_service
 from app.services.rag_service import rag_service
-from app.services.content_fetcher import mark_folo_read
+from app.services.content_fetcher import is_tg_cdn_image_url, mark_folo_read, rewrite_tg_cdn_image_url
+from app.services.telegraph_html import (
+    collect_img_srcs,
+    html_to_telegraph_nodes,
+    nodes_have_img,
+    rewrite_node_img_srcs,
+)
+from app.services.webhook_formatter import format_webhook_payload, inspect_webhook_response
 
 logger = logging.getLogger(__name__)
 
 TELEGRAPH_CONTENT_LIMIT = 60 * 1024
 TELEGRAPH_NAV_RESERVE = 1024
+TELEGRAPH_IMAGES_PER_ITEM = 12
+
+
+def strip_content_html(items: list) -> list:
+    out = []
+    changed = False
+    for it in items:
+        if not isinstance(it, dict):
+            out.append(it)
+            continue
+        item_copy = it
+        if "content_html" in it:
+            item_copy = {k: v for k, v in it.items() if k != "content_html"}
+            changed = True
+        tgroups = item_copy.get("theme_groups")
+        if isinstance(tgroups, list) and any(
+            isinstance(e, dict) and "content_html" in e
+            for g in tgroups if isinstance(g, dict)
+            for e in (g.get("entries") or [])
+        ):
+            if item_copy is it:
+                item_copy = dict(it)
+            new_groups = []
+            for g in tgroups:
+                if not isinstance(g, dict):
+                    new_groups.append(g)
+                    continue
+                new_entries = [
+                    {k: v for k, v in e.items() if k != "content_html"}
+                    if isinstance(e, dict) and "content_html" in e
+                    else e
+                    for e in (g.get("entries") or [])
+                ]
+                new_groups.append({**g, "entries": new_entries})
+            item_copy["theme_groups"] = new_groups
+            changed = True
+        out.append(item_copy)
+    return out if changed else items
 
 
 def _build_audio_message_text(source: str, ai_summary: str, telegraph_url: str) -> str:
-    ai_summary = _strip_markdown(ai_summary)
-    header = f"\U0001f3a7 <b>{source}</b>"
+    safe_source = html.escape(source or "", quote=False)
+    safe_summary = html.escape(_strip_markdown(ai_summary or ""), quote=False)
+    header = f"\U0001f3a7 <b>{safe_source}</b>"
     footer_lines = []
     if telegraph_url:
-        footer_lines.append(f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u7ffb\u8bd1\u8be6\u60c5</a>")
+        safe_url = html.escape(telegraph_url, quote=True)
+        footer_lines.append(f"\U0001f517 <a href=\"{safe_url}\">\u67e5\u770b\u7ffb\u8bd1\u8be6\u60c5</a>")
     footer = "\n".join(footer_lines)
     lines = [header]
-    if ai_summary:
-        lines.append(f"\n{ai_summary}")
+    if safe_summary:
+        lines.append(f"\n{safe_summary}")
     if footer:
         lines.append(f"\n{footer}")
     text = "\n".join(lines)
@@ -35,8 +93,8 @@ def _build_audio_message_text(source: str, ai_summary: str, telegraph_url: str) 
         overhead = len(header) + len(footer) + 2
         max_summary_len = 4096 - overhead - 10
         if max_summary_len > 50:
-            ai_summary = ai_summary[:max_summary_len]
-            lines = [header, f"\n{ai_summary}"]
+            safe_summary = safe_summary[:max_summary_len]
+            lines = [header, f"\n{safe_summary}"]
             if footer:
                 lines.append(f"\n{footer}")
             text = "\n".join(lines)
@@ -45,27 +103,40 @@ def _build_audio_message_text(source: str, ai_summary: str, telegraph_url: str) 
     return text
 
 
-def _build_folo_message_text(source: str, total: int, ai_summary: str, telegraph_url: str) -> str:
-    ai_summary = _strip_markdown(ai_summary)
-    header = f"\U0001f4ec <b>{source}</b>"
+def _build_folo_message_text(
+    source: str,
+    total: int,
+    ai_summary: str,
+    telegraph_url: str,
+    raw_total: Optional[int] = None,
+    passed_count: int = 0,
+) -> str:
+    safe_source = html.escape(source or "", quote=False)
+    safe_summary = html.escape(_strip_markdown(ai_summary or ""), quote=False)
+    header = f"\U0001f4ec <b>{safe_source}</b>"
     if total > 0:
-        footer_lines = [f"\U0001f4e8 <b>{total}</b> \u6761\u5185\u5bb9"]
+        if raw_total and raw_total > total:
+            suffix = f"（其余 {passed_count} 条附于全文页末）" if passed_count > 0 else ""
+            footer_lines = [f"\U0001f4e8 从 <b>{raw_total}</b> 条中精选 <b>{total}</b> 条内容{suffix}"]
+        else:
+            footer_lines = [f"\U0001f4e8 <b>{total}</b> \u6761\u5185\u5bb9"]
     else:
         footer_lines = ["\U0001f4ed \u6682\u65e0\u66f4\u65b0"]
     if telegraph_url:
-        footer_lines.append(f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
+        safe_url = html.escape(telegraph_url, quote=True)
+        footer_lines.append(f"\U0001f517 <a href=\"{safe_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
     footer = "\n".join(footer_lines)
     lines = [header]
-    if ai_summary:
-        lines.append(f"\n{ai_summary}")
+    if safe_summary:
+        lines.append(f"\n{safe_summary}")
     lines.append(f"\n{footer}")
     text = "\n".join(lines)
     if len(text) > 4096:
         overhead = len(header) + len(footer) + 2
         max_summary_len = 4096 - overhead - 10
         if max_summary_len > 50:
-            ai_summary = ai_summary[:max_summary_len]
-            lines = [header, f"\n{ai_summary}", f"\n{footer}"]
+            safe_summary = safe_summary[:max_summary_len]
+            lines = [header, f"\n{safe_summary}", f"\n{footer}"]
             text = "\n".join(lines)
         else:
             text = text[:4096]
@@ -81,35 +152,37 @@ def _build_failure_message_text(
     timestamp: str = None
 ) -> str:
     """构建失败通知消息文本"""
-    from datetime import datetime
-    
     if timestamp is None:
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    
+
     reason_map = {
         "max_retries_exceeded": "达到最大重试次数",
         "exception": "处理异常",
         "cancelled": "处理被取消",
         "stale_processing": "处理超时(卡住恢复)",
     }
-    reason_text = reason_map.get(failure_reason, failure_reason)
-    
+    reason_text = html.escape(reason_map.get(failure_reason, str(failure_reason)), quote=False)
+    safe_source = html.escape(str(source or ""), quote=False)
+    safe_sub_type = html.escape(str(sub_type or ""), quote=False)
+    safe_timestamp = html.escape(str(timestamp), quote=False)
+
     header = "🔴 <b>订阅处理失败</b>"
     lines = [
         header,
-        f"\n📌 <b>订阅</b>: {source}",
-        f"\n📂 <b>类型</b>: {sub_type}",
-        f"\n❌ <b>失败原因</b>: {reason_map.get(failure_reason, failure_reason)}",
+        f"\n📌 <b>订阅</b>: {safe_source}",
+        f"\n📂 <b>类型</b>: {safe_sub_type}",
+        f"\n❌ <b>失败原因</b>: {reason_text}",
         f"\n🔢 <b>重试次数</b>: {retry_count}",
-        f"\n🕐 <b>时间</b>: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"\n🕐 <b>时间</b>: {safe_timestamp}",
     ]
-    
+
     if error_detail:
         error_short = error_detail[:200] + ("..." if len(error_detail) > 200 else "")
-        lines.append(f"\n📝 <b>错误详情</b>: <code>{error_short}</code>")
-    
-    lines.append(f"\n⚠️ 请检查订阅配置或稍后重试")
-    
+        safe_error = html.escape(error_short, quote=False)
+        lines.append(f"\n📝 <b>错误详情</b>: <code>{safe_error}</code>")
+
+    lines.append("\n⚠️ 请检查订阅配置或稍后重试")
+
     text = "\n".join(lines)
     if len(text) > 4096:
         text = text[:4093] + "..."
@@ -117,12 +190,19 @@ def _build_failure_message_text(
 
 
 class NotificationService:
+    TELEGRAPH_TOKEN_CACHE_KEY = "telegraph:access_token"
+    TELEGRAPH_TOKEN_TTL = 30 * 86400
+
+    def __init__(self):
+        self._telegraph_token: Optional[str] = None
+
     async def send_notification(self, notification_data: Dict[str, Any]) -> Dict[str, Any]:
         try:
             notification_type = notification_data.get("type", "webhook")
             if notification_type == "telegram":
                 result = await self._send_telegram_notification(notification_data)
-                if result.get("success"):
+                is_failure = bool(notification_data.get("data", {}).get("is_failure_notification"))
+                if result.get("success") and not is_failure:
                     await self._save_history(notification_data, result)
                 return result
             elif notification_type == "webhook":
@@ -141,7 +221,7 @@ class NotificationService:
     async def _save_history(self, notification_data: Dict[str, Any], send_result: Dict[str, Any]):
         try:
             sub_data = notification_data.get("data", {})
-            items = sub_data.get("items", [])
+            items = strip_content_html(sub_data.get("items", []))
             msg_ids = send_result.get("message_ids", [])
             record = {
                 "id": str(uuid.uuid4()),
@@ -180,17 +260,49 @@ class NotificationService:
             is_audio = sub_data.get("folo_view_category") == "audio"
 
             if not items:
+                if sub_data.get("skip_ai") and ai_summary:
+                    text = ai_summary[:4096]
+                else:
+                    text = "\u6682\u65e0\u6570\u636e"
+                tg_payload: Dict[str, Any] = {
+                    "chat_id": chat_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                }
+                if sub_data.get("is_failure_notification") and sub_id:
+                    tg_payload["reply_markup"] = {
+                        "inline_keyboard": [[
+                            {"text": "\U0001f504 \u7acb\u5373\u91cd\u8bd5", "callback_data": f"act:rt:{sub_id}"},
+                            {"text": "\u2699\ufe0f \u4fee\u6539\u914d\u7f6e", "callback_data": f"cfgs:{sub_id}"},
+                            {"text": "\U0001f4cb \u67e5\u770b\u8be6\u60c5", "callback_data": f"act:st:{sub_id}"},
+                        ]]
+                    }
                 result = await self._call_telegram_api(
-                    {"chat_id": chat_id, "text": "\u6682\u65e0\u6570\u636e", "parse_mode": "HTML"},
+                    tg_payload,
                     bot_token, sub_id,
                 )
                 return {**result, "message_ids": [result.get("message_id")] if result.get("success") else [], "telegraph_url": None}
 
             telegram_style = data.get("ai_style", "normal")
             source_type = sub_data.get("source_type", "")
-            telegraph_url = await self._create_telegraph_page(items, source, ai_summary, is_folo=is_folo, is_audio=is_audio, source_type=source_type)
+            raw_total = sub_data.get("raw_total")
+            passed_items = sub_data.get("passed_items") or []
+            sub_config = data.get("config") or {}
+            telegraph_url = await self._create_telegraph_page(
+                items,
+                source,
+                ai_summary,
+                is_folo=is_folo,
+                is_audio=is_audio,
+                source_type=source_type,
+                passed_items=passed_items,
+            )
 
-            result1 = await self._send_summary_text(chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url, telegram_style, is_folo=is_folo, is_audio=is_audio)
+            result1 = await self._send_summary_text(
+                chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url,
+                telegram_style, is_folo=is_folo, is_audio=is_audio, raw_total=raw_total,
+                passed_count=len(passed_items),
+            )
 
             ok = result1.get("success") or False
             msg_ids = []
@@ -205,21 +317,38 @@ class NotificationService:
                     "telegraph_url": telegraph_url,
                 }, ttl_until_midnight())
 
-            # Folo: 存储条目ID用于撤销已读 + 自动标记为已读
+            # Folo: 存储条目ID用于撤销已读 + 自动标记为已读（含被 Pass 的低分条目，避免下轮重复拉取评分）
             if ok and is_folo and sub_id and msg_ids:
-                entry_ids = [item.get("entry_id") for item in items if item.get("entry_id")]
+                entry_ids = []
+                titles = []
+                seen_eids = set()
+                for item in items:
+                    eid = item.get("entry_id")
+                    if eid and eid not in seen_eids:
+                        seen_eids.add(eid)
+                        entry_ids.append(eid)
+                        titles.append(item.get("title", ""))
+
+                mark_passed = bool(sub_config.get("folo_mark_passed_read", True))
+                if mark_passed:
+                    extra_pool = sub_data.get("all_folo_entries") or passed_items or []
+                    for pe in extra_pool:
+                        eid = pe.get("entry_id")
+                        if eid and eid not in seen_eids:
+                            seen_eids.add(eid)
+                            entry_ids.append(eid)
+                            t = pe.get("title", "")
+                            titles.append(f"[未入选] {t}" if t else "[未入选]")
+
                 if entry_ids:
                     push_key = f"folo:push:{sub_id}:{msg_ids[0]}"
-                    titles = []
-                    for item in items:
-                        if item.get("entry_id"):
-                            titles.append(item.get("title", ""))
                     await redis_client.set_cache(push_key, {
                         "entry_ids": entry_ids,
                         "titles": titles,
                         "view_category": sub_data.get("folo_view_category"),
                     }, ttl_until_midnight())
-                    asyncio.ensure_future(mark_folo_read(entry_ids))
+                    folo_token = sub_config.get("folo_token") or None
+                    asyncio.ensure_future(mark_folo_read(entry_ids, token=folo_token))
 
             if ok and is_folo and sub_id and msg_ids:
                 folo_next_cursor = sub_data.get("folo_next_cursor")
@@ -276,41 +405,67 @@ class NotificationService:
             logger.warning(f"Telegram\u901a\u77e5\u53d1\u9001\u5f02\u5e38: {e}")
             return {"success": False, "error": f"Telegram\u901a\u77e5\u53d1\u9001\u5931\u8d25: {str(e)}", "message_ids": [], "telegraph_url": None}
 
-    async def _send_summary_text(self, chat_id: str, bot_token: str, sub_id: str, source: str, total: int, ai_summary: str, telegraph_url: str, style: str = "normal", is_folo: bool = False, is_audio: bool = False) -> dict:
+    async def _send_summary_text(
+        self,
+        chat_id: str,
+        bot_token: str,
+        sub_id: str,
+        source: str,
+        total: int,
+        ai_summary: str,
+        telegraph_url: str,
+        style: str = "normal",
+        is_folo: bool = False,
+        is_audio: bool = False,
+        raw_total: Optional[int] = None,
+        passed_count: int = 0,
+    ) -> dict:
         is_reminder = False
         if is_audio:
             text = _build_audio_message_text(source, ai_summary, telegraph_url)
         elif is_folo:
-            text = _build_folo_message_text(source, total, ai_summary, telegraph_url)
+            text = _build_folo_message_text(
+                source, total, ai_summary, telegraph_url,
+                raw_total=raw_total, passed_count=passed_count,
+            )
         else:
-            ai_summary = _strip_markdown(ai_summary)
-            header = f"\U0001f4ec <b>{source}</b>"
-            is_reminder = "\u63d0\u9192" in source
+            safe_source = html.escape(source or "", quote=False)
+            safe_summary = html.escape(_strip_markdown(ai_summary or ""), quote=False)
+            header = f"\U0001f4ec <b>{safe_source}</b>"
+            is_reminder = "\u63d0\u9192" in (source or "")
             if is_reminder:
                 footer_lines = [f"\U0001f514 <b>{total}</b> \u6761\u63d0\u9192"]
+            elif raw_total and raw_total > total:
+                suffix = f"（其余 {passed_count} 条附于全文页末）" if passed_count > 0 else ""
+                footer_lines = [f"\U0001f4ca 从 <b>{raw_total}</b> 条中精选 <b>{total}</b> 条高分内容{suffix}"]
             else:
                 footer_lines = [f"\U0001f4ca <b>{total}</b> \u6761\u70ed\u95e8\u8bdd\u9898"]
             if telegraph_url:
-                footer_lines.append(f"\U0001f517 <a href=\"{telegraph_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
+                safe_url = html.escape(telegraph_url, quote=True)
+                footer_lines.append(f"\U0001f517 <a href=\"{safe_url}\">\u67e5\u770b\u5168\u6587\u8be6\u60c5</a>")
             footer = "\n".join(footer_lines)
             lines = [header]
-            if ai_summary:
-                lines.append(f"\n{ai_summary}")
+            if safe_summary:
+                lines.append(f"\n{safe_summary}")
             lines.append(f"\n{footer}")
             text = "\n".join(lines)
             if len(text) > 4096:
                 overhead = len(header) + len(footer) + 2
                 max_summary_len = 4096 - overhead - 10
                 if max_summary_len > 50:
-                    ai_summary = ai_summary[:max_summary_len]
-                    lines = [header, f"\n{ai_summary}", f"\n{footer}"]
+                    safe_summary = safe_summary[:max_summary_len]
+                    lines = [header, f"\n{safe_summary}", f"\n{footer}"]
                     text = "\n".join(lines)
                 else:
                     text = text[:4096]
 
         markup = self._build_inline_keyboard(sub_id, style, is_folo=is_folo)
         if is_reminder:
-            markup = {"inline_keyboard": []}
+            markup = (
+                {"inline_keyboard": [[{"text": "⚙️ 配置", "callback_data": f"cfgp:{sub_id}"}]]}
+                if sub_id
+                else {"inline_keyboard": []}
+            )
         return await self._call_telegram_api(
             {"chat_id": chat_id, "text": text[:4096], "parse_mode": "HTML", "disable_web_page_preview": True, "reply_markup": markup},
             bot_token, sub_id,
@@ -321,6 +476,7 @@ class NotificationService:
         if sub_id:
             buttons.append([
                 {"text": "\U0001f504 \u6362\u98ce\u683c", "callback_data": f"change_style:{sub_id}:{style}"},
+                {"text": "⚙️ 配置", "callback_data": f"cfgp:{sub_id}"},
             ])
             if is_folo:
                 folo_buttons = []
@@ -379,7 +535,7 @@ class NotificationService:
         for i, item in enumerate(items[:max_items]):
             title = item.get("title", "")
             hot = item.get("hot", "")
-            url = item.get("url", "")
+            url = item.get("url") or item.get("link", "")
             summary = item.get("summary", "")
             image = item.get("image", "")
             author = item.get("author", "")
@@ -400,14 +556,66 @@ class NotificationService:
                     "tag": "p",
                     "children": [{"tag": "b", "children": ["\u70ed\u5ea6: "]}, hot],
                 })
-            if image:
+
+            # AI 评分、富化摘要（快讯要点/前情提要/影响解读）置于图片与正文之前，先看摘要再决定是否精读
+            ai_score = item.get("ai_score")
+            ai_reason = item.get("ai_reason")
+            if ai_score is not None:
+                score_line = f"⭐ 评分: {ai_score}/10"
+                if ai_reason and ai_reason != "Analysis failed":
+                    score_line += f" — {ai_reason}"
                 nodes.append({
-                    "tag": "img",
-                    "attrs": {"src": image},
+                    "tag": "p",
+                    "children": [{"tag": "i", "children": [score_line]}],
                 })
-            if summary:
-                text = summary if summary_cap is None else summary[:summary_cap]
-                nodes.append({"tag": "p", "children": [text]})
+
+            enriched_blocks = item.get("enriched_blocks") or []
+            if enriched_blocks:
+                for blk in enriched_blocks:
+                    blk_title = str(blk.get("title") or blk.get("id") or "").strip()
+                    blk_content = str(blk.get("content") or "").strip()
+                    if not blk_content:
+                        continue
+                    nodes.append({
+                        "tag": "blockquote",
+                        "children": [{"tag": "b", "children": [f"{blk_title}："]}, blk_content],
+                    })
+                    refs = blk.get("refs") or []
+                    if refs:
+                        ref_labels = ", ".join(
+                            f"{r.get('date', '')} {r.get('source', '')}".strip()
+                            for r in refs
+                            if isinstance(r, dict)
+                        )
+                        if ref_labels:
+                            nodes.append({
+                                "tag": "p",
+                                "children": [{"tag": "i", "children": [f"↳ 历史参考：{ref_labels}"]}],
+                            })
+            else:
+                ai_item_summary = str(item.get("ai_item_summary") or "").strip()
+                if ai_item_summary and ai_item_summary != str(summary or "").strip():
+                    nodes.append({
+                        "tag": "blockquote",
+                        "children": [{"tag": "b", "children": ["要点："]}, ai_item_summary],
+                    })
+
+            item_images = item.get("images")
+            if item_images is None:
+                item_images = [image] if image else []
+            content_html = item.get("content_html") or ""
+            article_nodes = []
+            if is_folo and content_html:
+                article_nodes = html_to_telegraph_nodes(content_html, text_limit=summary_cap)
+            if article_nodes:
+                if not nodes_have_img(article_nodes):
+                    nodes.extend(self._image_nodes(item_images))
+                nodes.extend(article_nodes)
+            else:
+                nodes.extend(self._image_nodes(item_images))
+                if summary:
+                    text = summary if summary_cap is None else summary[:summary_cap]
+                    nodes.append({"tag": "p", "children": [text]})
             if url:
                 nodes.append({
                     "tag": "p",
@@ -415,6 +623,137 @@ class NotificationService:
                 })
             nodes.append({"tag": "hr"})
         return nodes
+
+    def _image_nodes(self, item_images: list) -> list:
+        nodes = []
+        rendered = []
+        for src in item_images:
+            if not src or src in rendered:
+                continue
+            rendered.append(src)
+            nodes.append({"tag": "img", "attrs": {"src": src}})
+            if len(rendered) >= TELEGRAPH_IMAGES_PER_ITEM:
+                break
+        return nodes
+
+    def _build_passed_items_nodes(self, passed_items: list) -> list:
+        """构建被 Pass（低分/超额未入选）条目的合并速览与原文链接区，附加在 Telegraph 页末。"""
+        if not passed_items:
+            return []
+        nodes: list = [
+            {"tag": "h3", "children": [f"📎 其他未入选内容速览（共 {len(passed_items)} 条）"]},
+        ]
+
+        # 主题/来源分布小结，便于快速扫视全局
+        source_counts: Dict[str, int] = {}
+        tag_counts: Dict[str, int] = {}
+        for it in passed_items:
+            src_label = (it.get("feed_title") or it.get("author") or "").strip()
+            if src_label:
+                source_counts[src_label] = source_counts.get(src_label, 0) + 1
+            for tg in (it.get("ai_tags") or [])[:2]:
+                ts = str(tg).strip()
+                if ts:
+                    tag_counts[ts] = tag_counts.get(ts, 0) + 1
+
+        summary_bits = []
+        if tag_counts:
+            top_tags = sorted(tag_counts.items(), key=lambda kv: -kv[1])[:6]
+            summary_bits.append("涉及主题：" + "、".join(f"{k}({v})" for k, v in top_tags))
+        if source_counts:
+            top_srcs = sorted(source_counts.items(), key=lambda kv: -kv[1])[:5]
+            summary_bits.append("主要来源：" + "、".join(f"{k}({v})" for k, v in top_srcs))
+        if summary_bits:
+            nodes.append({
+                "tag": "blockquote",
+                "children": ["以下条目未达到当前评分阈值或条数上限，按评分由高到低保留速览与原文链接。\n" + " ｜ ".join(summary_bits)],
+            })
+
+        li_nodes = []
+        for it in passed_items[:80]:
+            title = (it.get("title") or "(无标题)").strip()
+            url = (it.get("url") or it.get("link") or "").strip()
+            score = it.get("ai_score")
+            reason = (it.get("ai_item_summary") or it.get("ai_reason") or "").strip()
+            if reason == "Analysis failed":
+                reason = ""
+            src_label = (it.get("feed_title") or it.get("author") or "").strip()
+
+            children: list = []
+            if score is not None:
+                children.append({"tag": "b", "children": [f"[{score}分] "]})
+            if url:
+                children.append({"tag": "a", "attrs": {"href": url}, "children": [title]})
+            else:
+                children.append(title)
+            if src_label:
+                children.append(f" ({src_label})")
+            if reason:
+                children.append(f" — {reason[:120]}")
+            li_nodes.append({"tag": "li", "children": children})
+
+        if li_nodes:
+            nodes.append({"tag": "ul", "children": li_nodes})
+        return nodes
+
+    def _split_nodes_into_pages(self, node_blocks: list, prefix: Optional[list] = None) -> list:
+        """将任意 Telegraph 节点块列表按 60KB 上限切分为多页（适用于语鲸全文页及附带未入选区）。"""
+        budget = TELEGRAPH_CONTENT_LIMIT - TELEGRAPH_NAV_RESERVE
+        base_prefix = list(prefix or [])
+        pages: list = []
+        current: list = list(base_prefix)
+
+        def _size(ns: list) -> int:
+            return len(json.dumps(ns, ensure_ascii=False).encode("utf-8"))
+
+        for block in node_blocks:
+            block_nodes = block if isinstance(block, list) else [block]
+            if not block_nodes:
+                continue
+            if _size(current + block_nodes) > budget and len(current) > len(base_prefix):
+                pages.append(current)
+                current = []
+            if _size(current + block_nodes) > budget:
+                # 单块过大时逐节点切分
+                for n in block_nodes:
+                    if _size(current + [n]) > budget and current:
+                        pages.append(current)
+                        current = []
+                    current.append(n)
+            else:
+                current.extend(block_nodes)
+        if current or not pages:
+            pages.append(current)
+        return pages
+
+    async def _prepare_telegraph_images(self, client, pages: list) -> list:
+        """将 Telegraph 页面内的 cdn*.telesco.pe 图片改写为持久化缓存代理地址并提前预热缓存。"""
+        proxied_to_warm: list = []
+
+        def _rewriter(src: str) -> Optional[str]:
+            if not src:
+                return None
+            if is_tg_cdn_image_url(src):
+                new_src = rewrite_tg_cdn_image_url(src)
+                if new_src != src and new_src not in proxied_to_warm:
+                    proxied_to_warm.append(new_src)
+                return new_src
+            return src
+
+        rewritten_pages = [rewrite_node_img_srcs(p, _rewriter) for p in pages]
+        if proxied_to_warm:
+            sem = asyncio.Semaphore(6)
+
+            async def _warm(u: str) -> None:
+                async with sem:
+                    try:
+                        await client.head(u, timeout=6.0)
+                    except Exception:
+                        pass
+
+            await asyncio.gather(*[_warm(u) for u in proxied_to_warm[:30]], return_exceptions=True)
+            logger.info(f"Telegraph TG CDN 图片代理改写并预热完成: {len(proxied_to_warm)} 张")
+        return rewritten_pages
 
     def _fit_telegraph_size(self, nodes: list, rebuild) -> list:
         """Telegraph 页面内容上限 64KB，超了就把正文按二分法压缩到能放下为止"""
@@ -509,7 +848,52 @@ class NotificationService:
             await asyncio.sleep(0.5)
         return created[0][0]
 
-    async def _create_telegraph_page(self, items: list, source: str, ai_summary: str = "", is_folo: bool = False, is_audio: bool = False, source_type: str = "") -> str:
+    async def _get_telegraph_token(self, client, *, force_refresh: bool = False) -> str:
+        if not force_refresh:
+            if settings.TELEGRAPH_ACCESS_TOKEN:
+                return settings.TELEGRAPH_ACCESS_TOKEN
+            if self._telegraph_token:
+                return self._telegraph_token
+            if redis_client.redis:
+                try:
+                    cached = await redis_client.get_cache(self.TELEGRAPH_TOKEN_CACHE_KEY)
+                    if isinstance(cached, dict) and cached.get("access_token"):
+                        self._telegraph_token = cached["access_token"]
+                        return self._telegraph_token
+                except Exception as e:
+                    logger.debug(f"读取Telegraph缓存token失败: {e}")
+
+        acct_resp = await client.post(
+            "https://api.telegra.ph/createAccount",
+            json={"short_name": "AI_SubAssistant", "author_name": "AI\u8ba2\u9605\u52a9\u624b"},
+        )
+        acct = acct_resp.json()
+        if not acct.get("ok"):
+            logger.warning(f"\u521b\u5efaTelegraph\u8d26\u53f7\u5931\u8d25: {acct}")
+            return ""
+        token = acct["result"]["access_token"]
+        self._telegraph_token = token
+        if redis_client.redis:
+            try:
+                await redis_client.set_cache(
+                    self.TELEGRAPH_TOKEN_CACHE_KEY,
+                    {"access_token": token},
+                    self.TELEGRAPH_TOKEN_TTL,
+                )
+            except Exception as e:
+                logger.debug(f"缓存Telegraph token失败: {e}")
+        return token
+
+    async def _create_telegraph_page(
+        self,
+        items: list,
+        source: str,
+        ai_summary: str = "",
+        is_folo: bool = False,
+        is_audio: bool = False,
+        source_type: str = "",
+        passed_items: Optional[list] = None,
+    ) -> str:
         try:
             import httpx
 
@@ -520,22 +904,16 @@ class NotificationService:
             is_lingowhale = is_lingowhale_legacy or (source_type == "lingowhale_daily")
 
             async with httpx.AsyncClient(proxies=settings.PROXY_URL, timeout=15) as client:
-                acct_resp = await client.post(
-                    "https://api.telegra.ph/createAccount",
-                    json={"short_name": "AI_SubAssistant", "author_name": "AI\u8ba2\u9605\u52a9\u624b"},
-                )
-                acct = acct_resp.json()
-                if not acct.get("ok"):
-                    logger.warning(f"\u521b\u5efaTelegraph\u8d26\u53f7\u5931\u8d25: {acct}")
+                token = await self._get_telegraph_token(client)
+                if not token:
                     return ""
-                token = acct["result"]["access_token"]
 
                 nodes = []
                 pages = None
                 if is_audio and items:
                     item = items[0]
                     item_title = item.get("title", "")
-                    item_url = item.get("url", "")
+                    item_url = item.get("url") or item.get("link", "")
                     audio_url = item.get("audio_url", "")
                     author = item.get("author", "") or item.get("feed_title", "")
                     published_at = item.get("published_at", "")
@@ -648,32 +1026,81 @@ class NotificationService:
                     if merged_groups:
                         nodes.append({"tag": "h3", "children": ["\u4e3b\u9898\u5206\u5e03"]})
                         nodes.append({"tag": "hr"})
+                        entry_blocks: list = []
                         for grp in merged_groups:
-                            nodes.append({"tag": "h3", "children": [f"\U0001f4ca {grp['theme']}"]})
+                            entry_blocks.append([{"tag": "h3", "children": [f"\U0001f4ca {grp['theme']}"]}])
                             for e in grp["entries"]:
-                                title = e.get("title", "").strip()
-                                body = e.get("content", "").strip()
-                                src = e.get("source", "").strip()
-                                img = e.get("image", "")
-                                if title:
-                                    nodes.append({
-                                        "tag": "p",
-                                        "children": [{"tag": "b", "children": [title.rstrip("\u3002.\uff0c\uff0c")]}, "\u3002"],
+                                blk_nodes: list = []
+                                full_title = (e.get("full_title") or "").strip()
+                                title = (e.get("title") or "").strip()
+                                heading = full_title or title
+                                body = (e.get("content") or "").strip()
+                                full_content = (e.get("full_content") or "").strip()
+                                content_html = (e.get("content_html") or "").strip()
+                                viewpoints = e.get("viewpoints") or []
+                                src = (e.get("author") or e.get("source") or "").strip()
+                                img = (e.get("image") or "").strip()
+                                orig_url = (e.get("orig_url") or "").strip()
+                                entry_url = (e.get("url") or "").strip()
+
+                                if heading:
+                                    blk_nodes.append({
+                                        "tag": "h4",
+                                        "children": [heading.rstrip("\u3002.\uff0c")],
                                     })
-                                if body:
-                                    nodes.append({"tag": "p", "children": [body]})
-                                entry_url = e.get("url", "")
                                 if src:
-                                    nodes.append({
+                                    blk_nodes.append({
                                         "tag": "p",
                                         "children": [{"tag": "i", "children": [f"\u2014 \u6e90\uff1a{src}"]}],
                                     })
-                                if entry_url:
-                                    nodes.append({
-                                        "tag": "p",
-                                        "children": [{"tag": "a", "attrs": {"href": entry_url}, "children": ["\u5728\u8bed\u9cb8\u4e2d\u67e5\u770b"]}],
+                                # 摘要与观点放在正文与图片之前
+                                if viewpoints:
+                                    vp_text = "；".join(str(v) for v in viewpoints[:4])
+                                    blk_nodes.append({
+                                        "tag": "blockquote",
+                                        "children": [{"tag": "b", "children": ["核心要点："]}, vp_text],
                                     })
-                                nodes.append({"tag": "hr"})
+                                elif body and (full_content or content_html):
+                                    blk_nodes.append({
+                                        "tag": "blockquote",
+                                        "children": [{"tag": "b", "children": ["日报速览："]}, body],
+                                    })
+
+                                # 全文渲染（优先富文本 HTML，其次纯文本段落，最后回退短摘要）
+                                article_nodes = []
+                                if content_html:
+                                    article_nodes = html_to_telegraph_nodes(content_html, text_limit=12000)
+                                if article_nodes:
+                                    if img and not nodes_have_img(article_nodes):
+                                        blk_nodes.extend(self._image_nodes([img]))
+                                    blk_nodes.extend(article_nodes)
+                                elif full_content:
+                                    if img:
+                                        blk_nodes.extend(self._image_nodes([img]))
+                                    for para in full_content[:12000].split("\n"):
+                                        para = para.strip()
+                                        if para:
+                                            blk_nodes.append({"tag": "p", "children": [para]})
+                                else:
+                                    if img:
+                                        blk_nodes.extend(self._image_nodes([img]))
+                                    if body:
+                                        blk_nodes.append({"tag": "p", "children": [body]})
+
+                                link_children: list = []
+                                if orig_url:
+                                    link_children.append({"tag": "a", "attrs": {"href": orig_url}, "children": ["查看原文"]})
+                                if entry_url:
+                                    if link_children:
+                                        link_children.append(" ｜ ")
+                                    link_children.append({"tag": "a", "attrs": {"href": entry_url}, "children": ["语鲸原页"]})
+                                if link_children:
+                                    blk_nodes.append({"tag": "p", "children": link_children})
+                                blk_nodes.append({"tag": "hr"})
+                                entry_blocks.append(blk_nodes)
+
+                        pages = self._split_nodes_into_pages(entry_blocks, prefix=nodes)
+                        nodes = pages[0] if pages else nodes
 
                 else:
                     if ai_summary:
@@ -682,7 +1109,26 @@ class NotificationService:
 
                     prefix = list(nodes)
                     pages = self._split_content_pages(items, is_folo, prefix)
+                    if passed_items:
+                        passed_nodes = self._build_passed_items_nodes(passed_items)
+                        if passed_nodes:
+                            budget = TELEGRAPH_CONTENT_LIMIT - TELEGRAPH_NAV_RESERVE
+                            last_page = pages[-1]
+                            combined = last_page + passed_nodes
+                            if len(json.dumps(combined, ensure_ascii=False).encode("utf-8")) <= budget:
+                                pages[-1] = combined
+                            else:
+                                extra_pages = self._split_nodes_into_pages([passed_nodes])
+                                pages.extend(extra_pages)
                     nodes = pages[0] if pages else prefix
+
+                # 对所有页面中的 cdn*.telesco.pe 图片执行代理改写与预热
+                if pages and len(pages) > 1:
+                    pages = await self._prepare_telegraph_images(client, pages)
+                    nodes = pages[0]
+                else:
+                    prepared = await self._prepare_telegraph_images(client, [nodes])
+                    nodes = prepared[0]
 
                 if is_audio:
                     page_title = f"{source} - \u97f3\u9891\u6458\u8981"
@@ -708,6 +1154,19 @@ class NotificationService:
                     },
                 )
                 page = page_resp.json()
+                if not page.get("ok") and page.get("error") == "ACCESS_TOKEN_INVALID" and not settings.TELEGRAPH_ACCESS_TOKEN:
+                    token = await self._get_telegraph_token(client, force_refresh=True)
+                    if token:
+                        page_resp = await client.post(
+                            "https://api.telegra.ph/createPage",
+                            json={
+                                "access_token": token,
+                                "title": page_title,
+                                "author_name": "AI\u8ba2\u9605\u52a9\u624b",
+                                "content": json.dumps(nodes, ensure_ascii=False),
+                            },
+                        )
+                        page = page_resp.json()
                 if page.get("ok"):
                     page_url = page["result"]["url"]
                     logger.info(f"Telegraph\u9875\u9762\u521b\u5efa\u6210\u529f: {page_url}")
@@ -763,21 +1222,76 @@ class NotificationService:
         webhook_url = data.get("webhook_url") or settings.DEFAULT_WEBHOOK_URL
         if not webhook_url:
             return {"success": False, "error": "Webhook URL未配置"}
+        allowed_hosts = get_allowed_private_hosts(settings)
         try:
-            async with aiohttp.ClientSession() as session:
-                payload = {
-                    "subscription_id": data.get("subscription_id"),
-                    "event_type": data.get("type", "notification"),
-                    "data": data.get("data", {}),
-                    "timestamp": data.get("timestamp"),
-                    "metadata": data.get("metadata", {}),
+            current_url = await validate_public_http_url(
+                webhook_url, allow_private_hosts=allowed_hosts
+            )
+        except UnsafeURLError as e:
+            logger.warning(f"Webhook URL 被安全策略拦截 ({redact_url(webhook_url)}): {e}")
+            return {"success": False, "error": f"不安全的Webhook URL: {e}"}
+
+        try:
+            sub_config = data.get("config") or {}
+            platform = (
+                data.get("webhook_platform")
+                or sub_config.get("webhook_platform")
+                or settings.WEBHOOK_PLATFORM
+                or "generic"
+            )
+            custom_template = sub_config.get("webhook_template")
+            payload = format_webhook_payload(
+                platform, data, custom_template=custom_template
+            )
+            conn = aiohttp.TCPConnector(force_close=True)
+            async with aiohttp.ClientSession(connector=conn) as session:
+                method = "POST"
+                req_kwargs: Dict[str, Any] = {
+                    "json": payload,
+                    "timeout": aiohttp.ClientTimeout(total=settings.WEBHOOK_TIMEOUT),
+                    "allow_redirects": False,
                 }
-                async with session.post(webhook_url, json=payload, timeout=aiohttp.ClientTimeout(total=settings.WEBHOOK_TIMEOUT)) as response:
-                    if response.status == 200:
-                        logger.info(f"Webhook通知发送成功: {data.get('subscription_id')}")
-                        return {"success": True, "message": "Webhook通知发送成功", "status_code": response.status}
-                    logger.error(f"Webhook通知发送失败: {response.status}")
-                    return {"success": False, "error": f"Webhook通知发送失败: HTTP {response.status}", "status_code": response.status}
+                for hop in range(DEFAULT_MAX_REDIRECTS + 1):
+                    await validate_public_http_url(current_url, allow_private_hosts=allowed_hosts)
+                    async with session.request(method, current_url, **req_kwargs) as response:
+                        if is_redirect_status(response.status) and response.headers.get("Location"):
+                            if hop == DEFAULT_MAX_REDIRECTS:
+                                return {"success": False, "error": "Webhook重定向次数过多"}
+                            current_url = resolve_redirect_url(
+                                current_url, response.headers["Location"]
+                            )
+                            if response.status == 303 or (
+                                response.status in (301, 302) and method == "POST"
+                            ):
+                                method = "GET"
+                                req_kwargs.pop("json", None)
+                            continue
+                        resp_text = await response.text()
+                        ok, err_detail = inspect_webhook_response(
+                            platform, response.status, resp_text
+                        )
+                        if ok:
+                            logger.info(
+                                f"Webhook通知发送成功({platform}): {data.get('subscription_id')} -> {redact_url(current_url)}"
+                            )
+                            return {
+                                "success": True,
+                                "message": "Webhook通知发送成功",
+                                "status_code": response.status,
+                                "platform": platform,
+                            }
+                        logger.error(
+                            f"Webhook通知发送失败 ({platform}, {redact_url(current_url)}): {err_detail}"
+                        )
+                        return {
+                            "success": False,
+                            "error": f"Webhook通知发送失败: {err_detail}",
+                            "status_code": response.status,
+                        }
+                return {"success": False, "error": "Webhook重定向次数过多"}
+        except UnsafeURLError as e:
+            logger.warning(f"Webhook重定向目标被拦截: {e}")
+            return {"success": False, "error": f"不安全的Webhook重定向目标: {e}"}
         except aiohttp.ClientError as e:
             logger.error(f"Webhook请求失败: {e}")
             return {"success": False, "error": f"Webhook请求失败: {str(e)}"}
@@ -786,8 +1300,25 @@ class NotificationService:
             return {"success": False, "error": "Webhook请求超时"}
 
     async def _send_email_notification(self, data: Dict[str, Any]) -> Dict[str, Any]:
-        logger.warning(f"邮件通知未实现: {data.get('subscription_id')}")
-        return {"success": False, "error": "邮件通知尚未实现，请使用telegram或webhook方式"}
+        sub_data = data.get("data") or {}
+        sub_config = data.get("config") or {}
+        source = str(sub_data.get("source") or "AI订阅助手")
+        ai_summary = str(sub_data.get("ai_summary") or sub_data.get("summary") or "")
+        items = sub_data.get("items") or []
+        telegraph_url = str(sub_data.get("telegraph_url") or "")
+        explicit_to = sub_config.get("email_to")
+        if isinstance(explicit_to, str):
+            explicit_to = [a.strip() for a in explicit_to.split(",") if a.strip()]
+        result = await email_service.send_digest(
+            source,
+            ai_summary,
+            items,
+            telegraph_url=telegraph_url,
+            recipients=explicit_to if isinstance(explicit_to, list) else None,
+        )
+        if result.get("success") and not sub_data.get("is_failure_notification"):
+            await self._save_history(data, {"message_ids": [], "telegraph_url": telegraph_url or None})
+        return result
 
     async def _send_sms_notification(self, data: Dict[str, Any]) -> Dict[str, Any]:
         logger.warning(f"短信通知未实现: {data.get('subscription_id')}")
@@ -799,8 +1330,9 @@ class NotificationService:
         chat_id = settings.TELEGRAM_CHAT_ID
         if not bot_token or not chat_id:
             return {"success": False, "error": "Telegram未配置"}
-        
+
+        safe_text = html.escape(warning_message or "", quote=False)
         return await self._call_telegram_api(
-            {"chat_id": chat_id, "text": warning_message, "parse_mode": "HTML"},
+            {"chat_id": chat_id, "text": safe_text, "parse_mode": "HTML"},
             bot_token,
         )

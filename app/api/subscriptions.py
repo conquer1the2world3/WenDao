@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Depends, Query, status
-from typing import List, Optional
+from pydantic import BaseModel, Field
+from typing import Any, Dict, List, Optional
 import uuid
 import logging
 from datetime import datetime
@@ -10,6 +11,11 @@ from app.schemas.subscription import (
     SubscriptionResponse,
     SubscriptionListResponse
 )
+from app.services.presets import (
+    build_subscription_body_from_preset,
+    list_presets,
+    match_presets,
+)
 from app.services.subscription_service import SubscriptionService
 from app.core.redis_client import redis_client
 from app.models.subscription import Subscription, SubscriptionStatus
@@ -19,6 +25,25 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 subscription_service = SubscriptionService()
+
+
+def _enum_value(val) -> str:
+    return val.value if hasattr(val, "value") else str(val)
+
+
+def _build_subscription_payload(subscription_obj: Subscription) -> dict:
+    return {
+        "id": subscription_obj.id,
+        "name": subscription_obj.name,
+        "type": _enum_value(subscription_obj.type),
+        "config": subscription_obj.config,
+        "webhook_url": subscription_obj.webhook_url,
+        "notification_method": _enum_value(subscription_obj.notification_method),
+        "cron_expression": subscription_obj.cron_expression,
+        "ai_style": subscription_obj.ai_style,
+        "ai_temperature": subscription_obj.ai_temperature,
+        "ai_prompt_template": subscription_obj.ai_prompt_template,
+    }
 
 
 @router.post("/", response_model=SubscriptionResponse, status_code=status.HTTP_201_CREATED)
@@ -45,17 +70,7 @@ async def create_subscription(subscription: SubscriptionCreate, _=Depends(requir
         # 持久化到Redis
         await redis_client.save_subscription_data(subscription_id, subscription_obj.to_dict())
 
-        subscription_data = {
-            "id": subscription_id,
-            "name": subscription.name,
-            "type": subscription.type,
-            "config": subscription.config,
-            "webhook_url": subscription.webhook_url,
-            "cron_expression": subscription.cron_expression,
-            "ai_style": subscription.ai_style,
-            "ai_temperature": subscription.ai_temperature,
-            "ai_prompt_template": subscription.ai_prompt_template,
-        }
+        subscription_data = _build_subscription_payload(subscription_obj)
 
         if subscription.cron_expression:
             await redis_client.save_cron_subscription(
@@ -126,6 +141,43 @@ async def list_subscriptions(
         )
 
 
+class CreateFromPresetRequest(BaseModel):
+    preset_id: str = Field(..., description="预设 ID")
+    name: Optional[str] = Field(None, max_length=100, description="覆盖订阅名称")
+    cron_expression: Optional[str] = Field(None, description="覆盖 Cron 表达式")
+    ai_style: Optional[str] = Field(None, description="覆盖 AI 风格")
+    notification_method: Optional[str] = Field(None, description="覆盖通知方式")
+    config_overrides: Dict[str, Any] = Field(default_factory=dict, description="合并覆盖 config 字段")
+
+
+@router.get("/presets", response_model=dict)
+async def get_subscription_presets(
+    q: str = Query("", description="按中英文兴趣关键词匹配推荐预设"),
+    limit: int = Query(10, ge=1, le=20),
+):
+    items = match_presets(q, limit=limit) if q.strip() else list_presets()[:limit]
+    return {"total": len(items), "items": items}
+
+
+@router.post("/from-preset", response_model=SubscriptionResponse, status_code=status.HTTP_201_CREATED)
+async def create_subscription_from_preset(req: CreateFromPresetRequest, _=Depends(require_api_key)):
+    body = build_subscription_body_from_preset(
+        req.preset_id,
+        name=req.name,
+        cron_expression=req.cron_expression,
+        ai_style=req.ai_style,
+        notification_method=req.notification_method,
+        config_overrides=req.config_overrides or None,
+    )
+    if not body:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"未找到预设: {req.preset_id}",
+        )
+    sub_create = SubscriptionCreate(**body)
+    return await create_subscription(sub_create)
+
+
 @router.get("/{subscription_id}", response_model=SubscriptionResponse)
 async def get_subscription(subscription_id: str):
     raw = await redis_client.get_subscription_data(subscription_id)
@@ -162,12 +214,31 @@ async def update_subscription(
 
     update_data = subscription_update.dict(exclude_unset=True)
     for field, value in update_data.items():
-        if hasattr(subscription, field) and value is not None:
+        if not hasattr(subscription, field):
+            continue
+        if field == "cron_expression":
+            subscription.cron_expression = value or None
+        elif field == "webhook_url":
+            subscription.webhook_url = value or None
+        elif value is not None:
             setattr(subscription, field, value)
 
     subscription.updated_at = datetime.now()
 
     await redis_client.save_subscription_data(subscription_id, subscription.to_dict())
+
+    # 同步定时任务快照，避免 cron_subscriptions 保留旧配置
+    if subscription.cron_expression and subscription.status not in (
+        SubscriptionStatus.PAUSED,
+        SubscriptionStatus.CANCELLED,
+    ):
+        await redis_client.save_cron_subscription(
+            subscription_id,
+            subscription.cron_expression,
+            _build_subscription_payload(subscription),
+        )
+    else:
+        await redis_client.remove_cron_subscription(subscription_id)
 
     # 清除AI内容缓存，下次触发时重新用新配置生成
     await redis_client.clear_cache_pattern(f"cache:ai:{subscription_id}:*")
@@ -210,17 +281,7 @@ async def trigger_subscription(subscription_id: str, _=Depends(require_api_key))
     # 手动触发时清除旧缓存，确保重新AI生成
     await redis_client.clear_cache_pattern(f"cache:ai:{subscription_id}:*")
 
-    subscription_data = {
-        "id": subscription_id,
-        "name": subscription.name,
-        "type": subscription.type.value,
-        "config": subscription.config,
-        "webhook_url": subscription.webhook_url,
-        "cron_expression": subscription.cron_expression,
-        "ai_style": subscription.ai_style,
-        "ai_temperature": subscription.ai_temperature,
-        "ai_prompt_template": subscription.ai_prompt_template,
-    }
+    subscription_data = _build_subscription_payload(subscription)
 
     result = await subscription_service.create_subscription(subscription_data)
 
@@ -274,17 +335,7 @@ async def retry_subscription(subscription_id: str, _=Depends(require_api_key)):
     # 重试时清除旧缓存，确保重新AI生成
     await redis_client.clear_cache_pattern(f"cache:ai:{subscription_id}:*")
 
-    subscription_data = {
-        "id": subscription_id,
-        "name": subscription.name,
-        "type": subscription.type.value,
-        "config": subscription.config,
-        "webhook_url": subscription.webhook_url,
-        "cron_expression": subscription.cron_expression,
-        "ai_style": subscription.ai_style,
-        "ai_temperature": subscription.ai_temperature,
-        "ai_prompt_template": subscription.ai_prompt_template,
-    }
+    subscription_data = _build_subscription_payload(subscription)
 
     result = await subscription_service.create_subscription(subscription_data)
 

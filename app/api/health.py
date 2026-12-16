@@ -7,6 +7,7 @@ from datetime import datetime
 from app.core.redis_client import redis_client
 from app.core.config import settings
 from app.schemas.subscription import HealthCheckResponse
+from app.services.ai_tokens import get_usage_snapshot
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -159,7 +160,8 @@ async def detailed_health_check():
                 "version": settings.VERSION,
                 "uptime": time.time() - _start_time,
                 "debug_mode": settings.DEBUG
-            }
+            },
+            "ai_usage": get_usage_snapshot()
         }
         
     except Exception as e:

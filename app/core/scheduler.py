@@ -7,9 +7,19 @@ from typing import List, Dict, Any
 
 from app.core.config import settings
 from app.core.redis_client import redis_client
+from app.core.run_store import run_store
 from app.services.subscription_service import SubscriptionService
-from app.services.notification_service import NotificationService, _build_failure_message_text
+from app.services.content_fetcher import mark_folo_read
+from app.services.notification_service import NotificationService, _build_failure_message_text, strip_content_html
 from app.services.ai_service import AIService
+from app.services.dedup_service import (
+    apply_balanced_digest,
+    deduplicate_items_by_topic,
+    filter_and_rank_items,
+)
+from app.services.email_service import email_service
+from app.services.profile_registry import profile_registry
+from app.services.rag_service import rag_service
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +84,16 @@ class Scheduler:
             replace_existing=True
         )
 
+        # 可选：IMAP 邮件订阅/退订自动同步任务
+        if settings.EMAIL_IMAP_ENABLED and settings.EMAIL_IMAP_HOST:
+            self.scheduler.add_job(
+                self.check_email_subscriptions,
+                IntervalTrigger(minutes=5),
+                id="check_email_subscriptions",
+                name="同步邮件订阅者",
+                replace_existing=True
+            )
+
         self.scheduler.start()
         self.is_running = True
         logger.info("任务调度器已启动")
@@ -89,23 +109,36 @@ class Scheduler:
             logger.info("任务调度器已关闭")
     
     async def check_subscriptions(self):
-        """检查订阅状态"""
+        """检查订阅状态（使用 LMOVE 可靠出队 + 有界并发，避免单条慢任务阻塞全部订阅）"""
         logger.info("开始检查订阅状态...")
-        
+
         try:
             # 恢复卡在 processing 状态的订阅
             await self._recover_stale_processing()
 
-            # 从Redis队列获取待处理的订阅
+            # 批量可靠出队，按 SUBSCRIPTION_CONCURRENCY 并发处理
+            batch: List[tuple] = []
             while True:
-                subscription_data = await redis_client.dequeue_subscription()
+                subscription_data, raw_payload = await redis_client.dequeue_subscription_reliable()
                 if not subscription_data:
                     break
-                    
-                await self.process_subscription(subscription_data)
-                
+                batch.append((subscription_data, raw_payload))
+
+            if batch:
+                sem = asyncio.Semaphore(max(1, int(settings.SUBSCRIPTION_CONCURRENCY or 2)))
+
+                async def _run_item(sub_data: Dict[str, Any], raw: Any) -> None:
+                    try:
+                        async with sem:
+                            await self.process_subscription(sub_data)
+                    finally:
+                        if raw:
+                            await redis_client.ack_subscription(raw)
+
+                await asyncio.gather(*[_run_item(s, r) for s, r in batch])
+
             logger.info("订阅状态检查完成")
-            
+
         except asyncio.CancelledError:
             logger.error("检查订阅状态任务被取消")
         except Exception as e:
@@ -157,6 +190,7 @@ class Scheduler:
                             "summary": "",
                             "ai_summary": failure_text,
                             "skip_ai": True,
+                            "is_failure_notification": True,
                         },
                         "timestamp": datetime.now().isoformat()
                     })
@@ -193,17 +227,196 @@ class Scheduler:
             if result.get("success"):
                 # 处理成功，清除重试计数
                 await redis_client.clear_retry_count(subscription_id)
+                status_data = result.get("data", {})
+                if status_data.get("items"):
+                    status_data = {**status_data, "items": strip_content_html(status_data["items"])}
                 await redis_client.set_subscription_status(
                     subscription_id,
                     "completed",
-                    {"result": result.get("data")}
+                    {"result": status_data}
                 )
                 
-                # 如果需要发送通知，生成AI摘要并加入通知队列
+                # 如果需要发送通知，执行可选 Profile/评分/主题去重/配额/块级富化 → 生成摘要并加入通知队列
                 if result.get("needs_notification"):
                     notification_payload = result.get("data", {})
+                    sub_config = subscription_data.get("config") or {}
+                    sub_type = subscription_data.get("type")
+                    folo_view_cat = notification_payload.get("folo_view_category")
+                    is_audio_folo = folo_view_cat == "audio"
+                    run_id = run_store.new_run_id(subscription_id)
 
-                    if subscription_data.get("type") == "reminder":
+                    # 解析声明式 Profile（显式 config.profile > 类型默认映射）
+                    profile = profile_registry.resolve_for_subscription(
+                        sub_type or "", sub_config, folo_view_category=folo_view_cat
+                    )
+
+                    # Pass-1 评分筛选、主题去重、分类配额与 Pass-2 块级富化（按订阅 config 按需开启）
+                    score_threshold_raw = sub_config.get("score_threshold")
+                    score_threshold = float(score_threshold_raw) if score_threshold_raw is not None else None
+                    max_items_raw = sub_config.get("max_items")
+                    max_items = int(max_items_raw) if max_items_raw else None
+                    category_limits = sub_config.get("category_limits")
+                    default_cat_limit = sub_config.get("default_category_limit")
+                    enable_scoring = bool(sub_config.get("enable_scoring", False)) or (score_threshold is not None)
+                    enable_topic_dedup = bool(sub_config.get("topic_dedup", False))
+                    enable_enrichment = bool(sub_config.get("enable_enrichment", False))
+                    scorable_types = {"news", "rss", "folo", "lingowhale"}
+                    payload_items = notification_payload.get("items") or []
+
+                    if payload_items:
+                        await run_store.save_stage(
+                            run_id, subscription_id, "raw", payload_items,
+                            stage_meta={"count": len(payload_items), "profile": profile.id if profile else None},
+                        )
+
+                    if (
+                        sub_type in scorable_types
+                        and not is_audio_folo
+                        and not notification_payload.get("skip_ai")
+                        and payload_items
+                    ):
+                        working_items = list(payload_items)
+                        raw_total_count = len(working_items)
+                        all_folo_entries = [
+                            {"entry_id": it.get("entry_id"), "title": it.get("title", "")}
+                            for it in working_items
+                            if it.get("entry_id")
+                        ] if sub_type == "folo" else []
+
+                        def _item_identity(it: Dict[str, Any]) -> str:
+                            return str(it.get("entry_id") or it.get("url") or it.get("link") or it.get("title") or "")
+
+                        def _compact_passed(items_pool: List[Dict[str, Any]], selected_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                            selected_ids = {_item_identity(it) for it in selected_list}
+                            dropped = [it for it in items_pool if _item_identity(it) not in selected_ids]
+                            dropped.sort(
+                                key=lambda x: -(float(x["ai_score"]) if x.get("ai_score") is not None else -1.0)
+                            )
+                            compact: List[Dict[str, Any]] = []
+                            for it in dropped:
+                                compact.append({
+                                    "entry_id": it.get("entry_id", ""),
+                                    "title": it.get("title", ""),
+                                    "url": it.get("url") or it.get("link", ""),
+                                    "author": it.get("author", ""),
+                                    "feed_title": it.get("feed_title", ""),
+                                    "ai_score": it.get("ai_score"),
+                                    "ai_reason": it.get("ai_reason", ""),
+                                    "ai_item_summary": it.get("ai_item_summary", ""),
+                                    "ai_tags": list(it.get("ai_tags") or []),
+                                    "summary": str(it.get("summary") or "")[:200],
+                                })
+                            return compact
+
+                        if enable_scoring:
+                            source_label = notification_payload.get("source") or subscription_data.get("name", "")
+                            rubric = sub_config.get("scoring_rubric") or ""
+                            scored_all = await self.ai_service.analyze_items(
+                                working_items,
+                                source_name=source_label,
+                                rubric=rubric,
+                                profile=profile,
+                            )
+                            await run_store.save_stage(
+                                run_id, subscription_id, "scored", scored_all,
+                                stage_meta={"count": len(scored_all)},
+                            )
+                            working_items, stats = filter_and_rank_items(
+                                scored_all,
+                                score_threshold=score_threshold,
+                                max_items=None,  # 先做主题去重与配额均衡再统一截断
+                            )
+                            if enable_topic_dedup and len(working_items) >= 3:
+                                working_items = await deduplicate_items_by_topic(
+                                    working_items, self.ai_service
+                                )
+                            working_items = apply_balanced_digest(
+                                working_items,
+                                max_items=max_items,
+                                category_limits=category_limits if isinstance(category_limits, dict) else None,
+                                default_category_limit=int(default_cat_limit) if default_cat_limit else None,
+                            )
+                            passed_items = _compact_passed(scored_all, working_items)
+                            await run_store.save_stage(
+                                run_id, subscription_id, "filtered", working_items,
+                                stage_meta={
+                                    "raw_total": raw_total_count,
+                                    "selected": len(working_items),
+                                    "passed": len(passed_items),
+                                    "threshold": score_threshold,
+                                },
+                            )
+                            notification_payload["items"] = working_items
+                            notification_payload["passed_items"] = passed_items
+                            if all_folo_entries:
+                                notification_payload["all_folo_entries"] = all_folo_entries
+                            notification_payload["total"] = len(working_items)
+                            notification_payload["raw_total"] = raw_total_count
+                            notification_payload["filtered_out"] = raw_total_count - len(working_items)
+                            logger.info(
+                                f"Pass-1 评分筛选完成 {subscription_id}: "
+                                f"{raw_total_count} -> {len(working_items)} 条 (未入选 {len(passed_items)} 条, "
+                                f"threshold={score_threshold}, max_items={max_items}, topic_dedup={enable_topic_dedup})"
+                            )
+                            if not working_items and not sub_config.get("notify_when_filtered_empty"):
+                                # Folo 订阅全部未达标时默认仍标记已读，避免下轮重复拉取与重复评分死循环
+                                if (
+                                    sub_type == "folo"
+                                    and all_folo_entries
+                                    and bool(sub_config.get("folo_mark_passed_read", True))
+                                ):
+                                    folo_token = sub_config.get("folo_token") or None
+                                    all_eids = [e["entry_id"] for e in all_folo_entries if e.get("entry_id")]
+                                    if all_eids:
+                                        asyncio.ensure_future(mark_folo_read(all_eids, token=folo_token))
+                                        logger.info(
+                                            f"Folo 订阅 {subscription_id} 全部 {len(all_eids)} 条未达阈值，已自动标记已读避免重复评分"
+                                        )
+                                logger.info(f"订阅 {subscription_id} 所有条目均未达到评分阈值，跳过本次推送")
+                                return
+                        else:
+                            original_pool = list(working_items)
+                            if enable_topic_dedup and len(working_items) >= 3:
+                                working_items = await deduplicate_items_by_topic(
+                                    working_items, self.ai_service
+                                )
+                            if category_limits or default_cat_limit or (max_items and len(working_items) > max_items):
+                                working_items = apply_balanced_digest(
+                                    working_items,
+                                    max_items=max_items,
+                                    category_limits=category_limits if isinstance(category_limits, dict) else None,
+                                    default_category_limit=int(default_cat_limit) if default_cat_limit else None,
+                                )
+                            if len(working_items) != raw_total_count:
+                                passed_items = _compact_passed(original_pool, working_items)
+                                notification_payload["raw_total"] = raw_total_count
+                                notification_payload["items"] = working_items
+                                notification_payload["passed_items"] = passed_items
+                                if all_folo_entries:
+                                    notification_payload["all_folo_entries"] = all_folo_entries
+                                notification_payload["total"] = len(working_items)
+                                notification_payload["filtered_out"] = raw_total_count - len(working_items)
+                                await run_store.save_stage(
+                                    run_id, subscription_id, "filtered", working_items,
+                                    stage_meta={"raw_total": raw_total_count, "selected": len(working_items)},
+                                )
+
+                        # Pass-2 块级隔离富化（仅对 Top N 高分条目，接入 RAG history_search）
+                        if enable_enrichment and profile is not None and notification_payload.get("items"):
+                            enrich_top_n = int(sub_config.get("enrich_top_n") or 5)
+                            enriched_items = await self.ai_service.enrich_items(
+                                notification_payload["items"],
+                                profile,
+                                top_n=enrich_top_n,
+                                history_tool=rag_service.search_for_enrichment,
+                            )
+                            notification_payload["items"] = enriched_items
+                            await run_store.save_stage(
+                                run_id, subscription_id, "enriched", enriched_items,
+                                stage_meta={"top_n": enrich_top_n, "profile": profile.id},
+                            )
+
+                    if sub_type == "reminder":
                         # 提醒类型跳过AI，直接用预设内容
                         notification_payload["ai_summary"] = notification_payload.get("reminder_message", "提醒事项")
                         logger.info(f"提醒订阅跳过AI: {subscription_id}")
@@ -230,14 +443,38 @@ class Scheduler:
                         except Exception as e:
                             logger.warning(f"AI内容生成失败 {subscription_id}: {e}")
 
+                    notification_method = subscription_data.get("notification_method")
+                    if hasattr(notification_method, "value"):
+                        notification_method = notification_method.value
+                    webhook_url = subscription_data.get("webhook_url")
+                    if not notification_method:
+                        notification_type = "telegram"
+                    elif notification_method == "webhook" and not (webhook_url or settings.DEFAULT_WEBHOOK_URL):
+                        # 兼容旧订阅（未显式传 notification_method 时 schema 默认为 webhook 但未配 URL）
+                        notification_type = "telegram"
+                    else:
+                        notification_type = notification_method
+
                     notification_data = {
                         "subscription_id": subscription_id,
-                        "type": "telegram",
+                        "type": notification_type,
+                        "webhook_url": webhook_url,
                         "subscription_type": subscription_data.get("type"),
                         "ai_style": subscription_data.get("ai_style", "normal"),
+                        "config": sub_config,
+                        "run_id": run_id,
                         "data": notification_payload,
                         "timestamp": datetime.now().isoformat()
                     }
+                    await run_store.save_stage(
+                        run_id, subscription_id, "rendered",
+                        {
+                            "source": notification_payload.get("source", ""),
+                            "total": notification_payload.get("total", 0),
+                            "ai_summary": notification_payload.get("ai_summary", ""),
+                            "notification_type": notification_type,
+                        },
+                    )
                     await redis_client.enqueue_notification(notification_data)
                     
             else:
@@ -279,6 +516,7 @@ class Scheduler:
                             "summary": "",
                             "ai_summary": failure_text,
                             "skip_ai": True,
+                            "is_failure_notification": True,
                         },
                         "timestamp": datetime.now().isoformat()
                     })
@@ -310,6 +548,7 @@ class Scheduler:
                     "summary": "",
                     "ai_summary": failure_text,
                     "skip_ai": True,
+                    "is_failure_notification": True,
                 },
                 "timestamp": datetime.now().isoformat()
             })
@@ -340,6 +579,7 @@ class Scheduler:
                         "summary": "",
                         "ai_summary": failure_text,
                         "skip_ai": True,
+                        "is_failure_notification": True,
                     },
                     "timestamp": datetime.now().isoformat()
                 })
@@ -359,24 +599,43 @@ class Scheduler:
             logger.error(f"发送通知时发生错误: {e}")
     
     async def process_notification(self, notification_data: Dict[str, Any]):
-        """处理单个通知"""
+        """处理单个通知（支持发送失败自动重试，最多 NOTIFICATION_MAX_RETRIES 次）"""
         subscription_id = notification_data.get("subscription_id")
         notification_type = notification_data.get("type")
-        
+        attempt = int(notification_data.get("_notify_attempt", 0))
+
         try:
-            logger.info(f"发送通知: {subscription_id} - {notification_type}")
-            
+            logger.info(f"发送通知: {subscription_id} - {notification_type} (attempt={attempt + 1})")
+
             # 调用通知服务发送通知
             result = await self.notification_service.send_notification(notification_data)
-            
+
             if result.get("success"):
                 logger.info(f"通知发送成功: {subscription_id}")
             else:
-                logger.error(f"通知发送失败: {subscription_id} - {result.get('error')}")
-                # 可以在这里实现通知重试逻辑
-                
+                err = result.get("error")
+                logger.error(f"通知发送失败: {subscription_id} - {err}")
+                next_attempt = attempt + 1
+                if next_attempt < settings.NOTIFICATION_MAX_RETRIES:
+                    retry_payload = {**notification_data, "_notify_attempt": next_attempt}
+                    await redis_client.enqueue_notification(retry_payload)
+                    logger.info(
+                        f"通知已重新入队重试 ({next_attempt}/{settings.NOTIFICATION_MAX_RETRIES}): {subscription_id}"
+                    )
+
         except (Exception, asyncio.CancelledError) as e:
             logger.error(f"处理通知 {subscription_id} 时发生错误: {e}")
+            next_attempt = attempt + 1
+            if not isinstance(e, asyncio.CancelledError) and next_attempt < settings.NOTIFICATION_MAX_RETRIES:
+                retry_payload = {**notification_data, "_notify_attempt": next_attempt}
+                await redis_client.enqueue_notification(retry_payload)
+
+    async def check_email_subscriptions(self):
+        """定期同步 IMAP 邮件订阅/退订指令"""
+        try:
+            await email_service.sync_imap_subscriptions()
+        except Exception as e:
+            logger.error(f"同步邮件订阅失败: {e}")
     
     async def monitor_queues(self):
         """监控队列状态"""

@@ -6,42 +6,53 @@ AI自动化订阅助手 — FastAPI + Redis + Ollama subscription manager.
 
 ## Session 0: First Action — Check Server Status
 
-**无论用户说什么，第一件事：检查 `localhost:8000` 是否活着。** 本项目的常见死法：
-1. 端口冲突（旧进程残留）→ 重启前 `fuser -k 8000/tcp`
-2. 重启失败（kill 后新 uvicorn 没起来）
-3. Redis / 代理挂了 → 轮询不可用但 API 还能返回 200
+**无论用户说什么，第一件事：检查 `localhost:8000` 是否活着。**
 
 ```bash
 curl -s --max-time 3 http://localhost:8000/api/v1/health/
+systemctl is-active ai-subscription
 ```
 
-如果挂了 → 先启动再排查其它问题。
+如果挂了 → 先 `sudo systemctl start ai-subscription` 再排查其它问题。
 
-### 启动命令（必须用 nohup，否则 bash 超时会连带杀死进程）
+## 服务由 systemd 托管（2026-12-02 起）
+
+应用不再是前台 `nohup uvicorn` 进程，而是 systemd 服务 `/etc/systemd/system/ai-subscription.service`
+（`User=vps_zfsilll`，`WorkingDirectory=/mnt/e/ai-subscription-assistant`，`Restart=always`，`RestartSec=10`）。
+
+**开机自动拉起的完整链路**（四环，缺一不可）：
+
+```
+Windows 登录
+ └─ 启动文件夹 WSL-KeepAlive.vbs        # wsl.exe -d Debian -u root -- sleep 2147483647
+     └─ .wslconfig: systemd=true        # systemd 作为 PID 1
+         ├─ redis-server.service        # enabled，ai-subscription 通过 Requires/After 依赖它
+         ├─ opencode-web.service        # enabled
+         └─ ai-subscription.service     # enabled
+```
+
+**为什么必须单 worker**：`TelegramPolling` 长轮询和 APScheduler 都是进程内单例，`--workers > 1` 会导致同一通知重复推送。unit 里因此不带 `--workers`，也不要加 `--reload`（开发模式，配合 systemd 会反复重启）。
+
+### 日常命令
 
 ```bash
-# 先杀掉占用端口的旧进程（fuser/lsof 不可用，用 ss+kill）
-kill $(ss -tlnp | grep ':8000 ' | grep -oP 'pid=\K[0-9]+') 2>/dev/null
-sleep 1
-nohup python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --log-level warning > /tmp/uvicorn.log 2>&1 &
-sleep 3
-curl -s http://localhost:8000/api/v1/health/
+sudo systemctl restart ai-subscription    # 改完代码后重启（等价于原来的 kill + nohup）
+sudo systemctl status ai-subscription
+journalctl -u ai-subscription -f           # 实时日志（替代 /tmp/uvicorn.log）
+journalctl -u ai-subscription --since "10 min ago" -p warning
 ```
 
-## Session 1: After Implementation — Restart Server
+### ⚠️ 不要再用旧的 kill+nohup 组合
 
-**每次功能新增或 bug 修复完成后，必须重启 uvicorn 应用最新代码。** 不改代码不需要重启。Python 没有热重载机制（`--reload` 仅限开发），新代码只有重新加载进程才能生效。
+原来 AGENTS.md 里的 `kill $(ss -tlnp | grep ':8000 ' ...)` + `nohup uvicorn ...` 现在会和 systemd 打架：
+systemd 认为进程异常退出 → 10 秒后自动拉起一个新实例 → 与手动启动的进程抢占 8000 端口。
+**结果就是 AGENTS.md 里记录的"端口冲突死法"自己制造出来。** 一律走 `systemctl restart`。
 
-```bash
-# 先杀掉占用端口的旧进程（fuser/lsof 不可用，用 ss+kill）
-kill $(ss -tlnp | grep ':8000 ' | grep -oP 'pid=\K[0-9]+') 2>/dev/null
-sleep 1
-nohup python3 -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --log-level warning > /tmp/uvicorn.log 2>&1 &
-sleep 65
-curl -s http://localhost:8000/api/v1/health/
-```
+### 启动耗时
 
-> **注意**：如果使用 qwen3-embedding:8b（4096 维），首次启动或 embedding 维度变化时 RAG 索引重建需要 ~40-60 秒。sleep 3 不够，需要等待重建完成。后续启动如果 Redis 缓存了同维度 embedding 则瞬时完成。
+- `TimeoutStartSec=180`：首次启动或 embedding 维度变化时，RAG 索引重建需 ~40–60 秒（`EMBEDDING_MODEL` 默认 `qwen3-embedding:8b`，`EMBEDDING_DIM` 默认 4096）。
+- 重启后请 `sleep 70` 再打健康检查；Redis 已缓存同维度 embedding 时则瞬时完成。
+- Ollama 在 Windows 侧由启动文件夹的 `Ollama.lnk` 拉起，与 WSL 启动存在竞态。若日志出现 AI 调用失败，先确认 `curl -s http://localhost:11434/api/tags` 可达。
 
 ## Diagnostics: Proxy / Network Issues (2026-06-08)
 
@@ -144,10 +155,11 @@ python3 -m pytest tests/test_subscriptions.py -v # subscription CRUD tests
 - **Entrypoint**: `app/main.py` — FastAPI with `lifespan` handler that connects Redis + starts APScheduler.
 - **No SQL database**. Subscriptions in in-memory dict (`_subscriptions_store` in `app/api/subscriptions.py`). Redis holds queues (`subscription_queue`, `notification_queue`), status keys, retry counts, and history.
 - **Scheduler**: APScheduler `AsyncIOScheduler` runs inline. Checks queue every `SCHEDULER_INTERVAL_MINUTES` (default 5 min). Sends notifications every 1 min.
-- **AI backend**: Ollama serving `deepseek-r1:14b` at `http://host.docker.internal:11434/v1/`.
+- **AI backend**: Ollama serving `qwen3.5:9b` (configured via `OPENAI_MODEL`) at `http://localhost:11434/v1/`.
   - Calls go through `AIService.call_openai_api()` → `AsyncOpenAI` with custom `base_url`.
-  - Has a fallback `_call_ollama_generate()` that calls Ollama's `/api/generate` endpoint directly.
-  - Handles `thinking` field for reasoning models (deepseek-r1 outputs reasoning in a separate field).
+  - Has a fallback `_call_ollama_generate()` that calls Ollama's `/api/generate` endpoint directly (`OLLAMA_THINK=false` forces `think=false`).
+  - Handles `thinking` field for reasoning models (qwen3.5 outputs reasoning in a separate field).
+  - **No model names are hardcoded**: chat model from `OPENAI_MODEL`, embedding model from `EMBEDDING_MODEL` / `EMBEDDING_DIM`. Changing the embedding model requires updating both vars; a dimension mismatch triggers automatic index rebuild.
   - 8 style presets in `STYLE_PRESETS` — 4 zh + 4 en (concise/normal/detailed/humorous). Each has `prompt`, `temperature`, `max_tokens`.
 - **Worker mode** (`WORKER_MODE=true`) is declared in docker-compose but `app.worker` module does not exist. Only the inline scheduler works.
 - **Telegram integration**: Polling service (`TelegramPolling`) handles:
@@ -178,7 +190,10 @@ python3 -m pytest tests/test_subscriptions.py -v # subscription CRUD tests
 |-----|---------|------|
 | `OPENAI_API_KEY` | `ollama` | Required, but mocked in tests |
 | `OPENAI_BASE_URL` | `http://host.docker.internal:11434/v1/` | Ollama endpoint |
-| `OPENAI_MODEL` | `deepseek-r1:14b` | Local Ollama model |
+| `OPENAI_MODEL` | `qwen3.5:9b` | Local Ollama chat model (`.env` overrides) |
+| `OLLAMA_THINK` | `true` | `false` → native `/api/generate` with `think=false` |
+| `EMBEDDING_MODEL` | `qwen3-embedding:8b` | RAG embedding model |
+| `EMBEDDING_DIM` | `4096` | Must match `EMBEDDING_MODEL`; mismatch rebuilds index |
 | `REDIS_HOST` | `localhost` | |
 | `REDIS_PORT` | `6379` | Docker uses 6380 host-side |
 | `TELEGRAM_BOT_TOKEN` | — | Required for Telegram push |
@@ -197,3 +212,4 @@ Full list in `.env.example`.
 - No pre-commit hooks.
 - No coverage config.
 - Ollama fallback (`_call_ollama_generate`) uses raw `urllib` + `asyncio.get_event_loop().run_in_executor` — not ideal but functional.
+- `AIService._get_model_for_type()` / `_get_fallback_model()` were removed (dead code). Model selection is config-only (`OPENAI_MODEL` / `EMBEDDING_MODEL`); `tests/test_ai_service.py::TestModelSelection` guards against hardcoded names.

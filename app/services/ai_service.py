@@ -1,12 +1,64 @@
 import asyncio
-import logging
-from typing import Dict, Any, Optional
 import json
+import logging
 import re
+from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
+
+from pydantic import BaseModel, ValidationError
 
 from app.core.config import settings
+from app.models.content import ContentAnalysis
+from app.services.ai_tokens import record_error as record_ai_error
+from app.services.ai_tokens import record_usage as record_ai_usage
+from app.services.ai_utils import (
+    UNTRUSTED_INPUT_RULE,
+    is_ollama_endpoint,
+    parse_json_response,
+    select_content,
+    strip_think_tags,
+)
 
 logger = logging.getLogger(__name__)
+
+_ModelT = TypeVar("_ModelT", bound=BaseModel)
+
+
+class EnrichedBlockOutput(BaseModel):
+    id: str
+    content: str = ""
+    history_refs: List[str] = []
+
+
+class BaseBlocksOutput(BaseModel):
+    blocks: List[EnrichedBlockOutput] = []
+
+
+class ToolBlockOutput(BaseModel):
+    content: str = ""
+    history_refs: List[str] = []
+
+
+def _is_temperature_unsupported(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "temperature" in msg and any(
+        kw in msg for kw in ("unsupported", "not support", "not allowed", "only the default", "invalid")
+    )
+
+
+def _is_token_limit_unsupported(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "max_tokens" in msg and "max_completion_tokens" in msg
+
+
+def _model_prefers_max_completion_tokens(model: str) -> bool:
+    ml = (model or "").lower()
+    return any(ml.startswith(prefix) or f"/{prefix}" in ml for prefix in ("o1", "o3", "o4", "gpt-5"))
+
+DEFAULT_SCORING_RUBRIC = """评分标准（0-10分，可使用一位小数；请拉开区分度，正常有阅读价值的内容应落在 6.0-8.0 区间）：
+- 8.5-10分：行业重大突破、核心技术/模型发布、重磅政策/财经事件、高深度一手分析或硬核复盘
+- 6.5-8.4分：值得阅读的行业动态、实用产品/工具更新、有信息增量的新闻报道、高质量教程或观点分享
+- 4.5-6.4分：常规资讯、小幅版本更新、一般性社区讨论或已有事件的后续跟进
+- 0-4.4分：明显标题党、纯水帖、营销软文、情绪宣泄、无实质信息的碎片转发"""
 
 FOLO_AI_DATA_BUDGET = 4500
 _SOURCE_SUFFIX_RE = re.compile(r"\s*[-–—|]\s*(Telegram Channel|YouTube|RSSHub|WeChat|知乎)\s*$", re.I)
@@ -658,23 +710,16 @@ def _strip_markdown(text: str) -> str:
 class AIService:
     """AI服务"""
 
-    @staticmethod
-    def _get_model_for_type(subscription_type: str, config: Optional[Dict[str, Any]] = None) -> str:
-        if config and config.get("model"):
-            return config["model"]
-        return "qwen3:8b"
-
-    @staticmethod
-    def _get_fallback_model(subscription_type: str, config: Optional[Dict[str, Any]] = None) -> str:
-        if config and config.get("model"):
-            return settings.OPENAI_MODEL
-        return "qwen3:4b"
+    # 运行时能力探测缓存（按 (base_url, model) 记忆不支持的参数，避免反复 400）
+    _unsupported_temperature: set = set()
+    _use_max_completion_tokens: set = set()
 
     async def generate_smart_reply(self, context: Dict[str, Any]) -> Dict[str, Any]:
         """生成智能回复（webhooks回调用）"""
         try:
             event_type = context.get("type", "generic")
             data = context.get("data", {})
+            char_limit = int(context.get("char_limit", 50))
             prompt = (
                 f"你是一个智能订阅助手。用户完成了以下操作，请生成一句简短的确认回复:\n"
                 f"事件: {event_type}\n"
@@ -784,8 +829,12 @@ class AIService:
                 elif is_folo:
                     transcription = context.get("transcription", "")
                     if folo_view_category == "audio" and transcription:
+                        audio_budget = settings.ENRICH_MAX_CONTEXT_CHARS if settings.ENRICH_BASE_URL else 8000
+                        sampled_transcript = select_content(
+                            transcription, audio_budget, sampling="head-middle-tail"
+                        )
                         prompt = AUDIO_TRANSLATION_PROMPT["prompt"].format(
-                            transcription=transcription[:8000]
+                            transcription=sampled_transcript
                         )
                         temperature = (
                             ai_temperature
@@ -844,8 +893,10 @@ class AIService:
 
     async def generate_full_transcription_translation(self, transcription: str) -> Dict[str, Any]:
         try:
+            budget = settings.ENRICH_MAX_CONTEXT_CHARS if settings.ENRICH_BASE_URL else 8000
+            sampled = select_content(transcription, budget, sampling="head-middle-tail")
             prompt = AUDIO_FULL_TRANSLATION_PROMPT["prompt"].format(
-                transcription=transcription[:8000]
+                transcription=sampled
             )
             result = await self.call_openai_api(
                 prompt,
@@ -860,6 +911,353 @@ class AIService:
         except Exception as e:
             logger.error(f"生成全文翻译失败: {e}")
             return {"success": False, "error": str(e)}
+
+    @staticmethod
+    def _resolve_tier_config(tier: str = "enrich") -> Dict[str, Any]:
+        """解析分层模型配置：scoring → 小模型快速评分；enrich → 高性能大模型富化/摘要。"""
+        default_cfg = {
+            "api_key": settings.OPENAI_API_KEY,
+            "base_url": settings.OPENAI_BASE_URL,
+            "model": settings.OPENAI_MODEL,
+            "think": settings.OLLAMA_THINK,
+            "is_fallback_eligible": False,
+        }
+        if tier == "scoring":
+            base_url = settings.SCORING_BASE_URL or settings.OPENAI_BASE_URL
+            api_key = settings.SCORING_API_KEY or settings.OPENAI_API_KEY
+            model = settings.SCORING_MODEL or settings.OPENAI_MODEL
+            return {
+                "api_key": api_key,
+                "base_url": base_url,
+                "model": model,
+                "think": settings.SCORING_THINK,
+                "is_fallback_eligible": bool(settings.SCORING_BASE_URL and settings.SCORING_BASE_URL != settings.OPENAI_BASE_URL),
+            }
+        if tier == "enrich" and (settings.ENRICH_BASE_URL or settings.ENRICH_MODEL):
+            base_url = settings.ENRICH_BASE_URL or settings.OPENAI_BASE_URL
+            api_key = settings.ENRICH_API_KEY or settings.OPENAI_API_KEY or "local"
+            model = settings.ENRICH_MODEL or settings.OPENAI_MODEL
+            return {
+                "api_key": api_key,
+                "base_url": base_url,
+                "model": model,
+                "think": settings.OLLAMA_THINK,
+                "is_fallback_eligible": bool(settings.OPENAI_API_KEY and base_url != settings.OPENAI_BASE_URL),
+            }
+        return default_cfg
+
+    async def complete_json(
+        self,
+        prompt: str,
+        schema: Type[_ModelT],
+        *,
+        system_prompt: Optional[str] = None,
+        tier: str = "scoring",
+        max_tokens: int = 400,
+        temperature: float = 0.2,
+    ) -> Tuple[Optional[_ModelT], Optional[str]]:
+        """调用 LLM 获取 JSON 并用 Pydantic 校验；解析/校验失败时自动执行 1 次 temperature=0 修复重试。"""
+        res = await self.call_openai_api(
+            prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            tier=tier,
+            system_prompt=system_prompt,
+        )
+        if not res.get("success") or not res.get("content"):
+            return None, res.get("error") or "LLM 返回为空"
+
+        raw_text = res["content"]
+        last_error = ""
+        try:
+            data = parse_json_response(raw_text)
+            return schema.model_validate(data), None
+        except (ValueError, ValidationError) as exc:
+            last_error = str(exc)
+
+        # 1 次 temperature=0 自修复重试
+        repair_prompt = (
+            "你上一次返回的 JSON 无法通过格式或字段校验，请仅输出一个合法的 JSON 对象，不要包含任何多余说明。\n"
+            f"校验错误：\n{last_error[:600]}\n\n"
+            f"原始输出：\n{raw_text[:1200]}"
+        )
+        repair_res = await self.call_openai_api(
+            repair_prompt,
+            max_tokens=max_tokens,
+            temperature=0.0,
+            tier=tier,
+            system_prompt=system_prompt,
+        )
+        if not repair_res.get("success") or not repair_res.get("content"):
+            return None, f"JSON修复调用失败: {repair_res.get('error') or last_error}"
+
+        try:
+            repaired_data = parse_json_response(repair_res["content"])
+            return schema.model_validate(repaired_data), None
+        except (ValueError, ValidationError) as exc:
+            return None, f"JSON校验失败(修复后仍无效): {exc}"
+
+    async def analyze_item(
+        self,
+        item: Dict[str, Any],
+        source_name: str = "",
+        rubric: str = "",
+        profile: Optional[Any] = None,
+    ) -> ContentAnalysis:
+        """Pass-1：对单条内容进行 0-10 重要性评分、理由、简短摘要与标签提取。"""
+        title = str(item.get("title") or "").strip()
+        raw_body = str(
+            item.get("content")
+            or item.get("summary")
+            or item.get("transcription")
+            or ""
+        ).strip()
+        sampling = "head-middle-tail"
+        max_chars = 2500
+        if profile is not None and hasattr(profile, "contract"):
+            sampling = profile.contract.sampling
+            max_chars = profile.contract.analysis_max_chars
+        sampled_body = select_content(raw_body, max_chars, sampling=sampling)
+        author = str(item.get("author") or item.get("feed_title") or "").strip()
+        hot = str(item.get("hot") or "").strip()
+
+        meta_parts = []
+        if source_name:
+            meta_parts.append(f"来源：{source_name}")
+        if author:
+            meta_parts.append(f"作者/频道：{author}")
+        if hot:
+            meta_parts.append(f"热度：{hot}")
+        meta_line = " | ".join(meta_parts)
+
+        profile_rubric = getattr(profile, "analysis_prompt", "") if profile is not None else ""
+        effective_rubric = (
+            rubric.strip()
+            if rubric and rubric.strip()
+            else (profile_rubric.strip() if profile_rubric else DEFAULT_SCORING_RUBRIC)
+        )
+        system_prompt = (
+            "你是一个严格、客观的信息筛选评估员。请根据评分标准对单条内容打分，并只输出合法 JSON 对象。\n"
+            f"{UNTRUSTED_INPUT_RULE}"
+        )
+        user_prompt = (
+            f"{effective_rubric}\n\n"
+            "请评估以下内容，返回严格 JSON（不要输出 Markdown 以外的多余文字）：\n"
+            '{"score": 0到10的数字, "reason": "不超过40字的中文打分理由", "summary": "不超过80字的中文要点摘要", "tags": ["标签1", "标签2"]}\n\n'
+            f"标题：{title}\n"
+            f"{meta_line}\n"
+            f"正文/摘要：\n{sampled_body or '(无正文)'}"
+        )
+
+        parsed, err = await self.complete_json(
+            user_prompt,
+            ContentAnalysis,
+            system_prompt=system_prompt,
+            tier="scoring",
+            max_tokens=320,
+            temperature=0.2,
+        )
+        if parsed is not None:
+            return parsed
+        logger.warning(f"Pass-1 评分降级 ({title[:40]}): {err}")
+        return ContentAnalysis(score=None, reason="Analysis failed", summary="", tags=[])
+
+    async def analyze_items(
+        self,
+        items: List[Dict[str, Any]],
+        source_name: str = "",
+        rubric: str = "",
+        concurrency: Optional[int] = None,
+        profile: Optional[Any] = None,
+    ) -> List[Dict[str, Any]]:
+        """批量并发对条目执行 Pass-1 评分，失败单条降级为 ai_score=None 不阻塞整批。"""
+        if not items:
+            return []
+        limit = max(1, int(concurrency or settings.SCORING_CONCURRENCY or 2))
+        sem = asyncio.Semaphore(limit)
+
+        async def _score_one(item: Dict[str, Any]) -> Dict[str, Any]:
+            enriched = dict(item)
+            async with sem:
+                analysis = await self.analyze_item(
+                    enriched, source_name=source_name, rubric=rubric, profile=profile
+                )
+            enriched["ai_score"] = analysis.score
+            enriched["ai_reason"] = analysis.reason
+            enriched["ai_tags"] = list(analysis.tags)
+            if analysis.summary:
+                enriched["ai_item_summary"] = analysis.summary
+            return enriched
+
+        return list(await asyncio.gather(*[_score_one(it) for it in items]))
+
+    async def enrich_item(
+        self,
+        item: Dict[str, Any],
+        profile: Any,
+        *,
+        history_tool: Optional[Any] = None,
+    ) -> List[Dict[str, Any]]:
+        """Pass-2 块级隔离富化（借鉴 Horizon ContentEnricher）：
+
+        1. 无工具的基础块（如 summary / impact / takeaway）在隔离调用中一次生成，不混入外部工具噪声；
+        2. 允许 history_search 的块（如 background）最多发起 1 次历史检索（最多 3 条），
+           在独立调用中生成，并严格校验 history_refs 必须出自本次检索结果。
+        """
+        if profile is None or not getattr(profile, "blocks", None):
+            return []
+
+        title = str(item.get("title") or "").strip()
+        raw_body = str(
+            item.get("content")
+            or item.get("summary")
+            or item.get("transcription")
+            or ""
+        ).strip()
+        sampling = profile.contract.sampling
+        max_chars = min(profile.contract.enrichment_max_chars, settings.ENRICH_MAX_CONTEXT_CHARS)
+        sampled_body = select_content(raw_body, max_chars, sampling=sampling)
+        enrichment_rules = getattr(profile, "enrichment_prompt", "") or ""
+        system_prompt = (
+            f"你是专业信息编辑，正在为「{profile.name}」栏目撰写结构化深度解读，请只输出严格 JSON。\n"
+            f"{UNTRUSTED_INPUT_RULE}"
+        )
+
+        base_blocks = [b for b in profile.blocks if not b.tools]
+        tool_blocks = [b for b in profile.blocks if b.tools]
+        results_by_id: Dict[str, Dict[str, Any]] = {}
+
+        # 1. 基础块生成（零工具上下文）
+        if base_blocks:
+            block_spec = "\n".join(
+                f'- id="{b.id}" ({b.title}, {"必填" if b.required else "可选"})'
+                for b in base_blocks
+            )
+            base_prompt = (
+                f"{enrichment_rules}\n\n"
+                f"请仅基于下方原文，生成以下内容块：\n{block_spec}\n\n"
+                '严格返回 JSON：{"blocks": [{"id": "块id", "content": "中文内容"}]}\n\n'
+                f"标题：{title}\n"
+                f"正文：\n{sampled_body or '(无正文)'}"
+            )
+            parsed_base, err = await self.complete_json(
+                base_prompt,
+                BaseBlocksOutput,
+                system_prompt=system_prompt,
+                tier="enrich",
+                max_tokens=900,
+                temperature=0.3,
+            )
+            allowed_base_ids = {b.id: b for b in base_blocks}
+            if parsed_base is not None:
+                for blk in parsed_base.blocks:
+                    meta_blk = allowed_base_ids.get(blk.id)
+                    content_str = _strip_markdown(blk.content or "").strip()
+                    if meta_blk and content_str and blk.id not in results_by_id:
+                        results_by_id[blk.id] = {
+                            "id": meta_blk.id,
+                            "title": meta_blk.title,
+                            "content": content_str,
+                            "refs": [],
+                        }
+            elif err:
+                logger.warning(f"Pass-2 基础块富化降级 ({title[:40]}): {err}")
+
+        # 2. 工具块隔离生成（每个条目最多 1 次 history_search）
+        history_hits: Optional[List[Dict[str, Any]]] = None
+        for blk in tool_blocks:
+            if "history_search" not in blk.tools or history_tool is None:
+                continue
+            if history_hits is None:
+                query_terms = " ".join(
+                    [title] + [str(t) for t in (item.get("ai_tags") or [])[:3]]
+                ).strip()
+                item_url = str(item.get("url") or item.get("link") or "")
+                try:
+                    history_hits = await history_tool(
+                        query_terms, exclude_url=item_url, days=90, top_k=3
+                    )
+                except Exception as exc:
+                    logger.warning(f"history_search 工具调用失败: {exc}")
+                    history_hits = []
+
+            if not history_hits:
+                continue
+
+            valid_ref_map = {h["history_id"]: h for h in history_hits if h.get("history_id")}
+            hist_lines = [
+                f"- [history_id={h['history_id']}] ({h.get('date', '未知日期')} | {h.get('source', '')}) {h.get('snippet', '')[:300]}"
+                for h in history_hits
+            ]
+            tool_prompt = (
+                f"{enrichment_rules}\n\n"
+                f"请仅结合下方【历史推送证据】撰写「{blk.title}」(id={blk.id}) 块（1-3 句中文，注明历史日期）。"
+                "如果历史证据与当前事件并无实质关联，请把 content 设为空字符串。\n"
+                '严格返回 JSON：{"content": "...", "history_refs": ["引用的history_id"]}\n\n'
+                f"当前标题：{title}\n"
+                f"当前摘要：{sampled_body[:600]}\n\n"
+                "【历史推送证据】：\n" + "\n".join(hist_lines)
+            )
+            parsed_tool, err = await self.complete_json(
+                tool_prompt,
+                ToolBlockOutput,
+                system_prompt=system_prompt,
+                tier="enrich",
+                max_tokens=450,
+                temperature=0.2,
+            )
+            if parsed_tool is not None:
+                content_str = _strip_markdown(parsed_tool.content or "").strip()
+                if content_str:
+                    # 严格校验引用必须来自本次工具返回
+                    verified_refs = [
+                        {
+                            "history_id": rid,
+                            "date": valid_ref_map[rid].get("date", ""),
+                            "source": valid_ref_map[rid].get("source", ""),
+                        }
+                        for rid in parsed_tool.history_refs
+                        if rid in valid_ref_map
+                    ]
+                    results_by_id[blk.id] = {
+                        "id": blk.id,
+                        "title": blk.title,
+                        "content": content_str,
+                        "refs": verified_refs,
+                    }
+            elif err:
+                logger.warning(f"Pass-2 工具块({blk.id})富化降级 ({title[:40]}): {err}")
+
+        # 按 profile 声明顺序输出
+        return [results_by_id[b.id] for b in profile.blocks if b.id in results_by_id]
+
+    async def enrich_items(
+        self,
+        items: List[Dict[str, Any]],
+        profile: Any,
+        *,
+        top_n: int = 5,
+        history_tool: Optional[Any] = None,
+        concurrency: int = 2,
+    ) -> List[Dict[str, Any]]:
+        """对前 top_n 条高分条目并发执行 Pass-2 块级富化，其余条目保持原样。"""
+        if not items or profile is None:
+            return [dict(it) for it in items]
+
+        cap = max(1, int(top_n))
+        sem = asyncio.Semaphore(max(1, int(concurrency)))
+
+        async def _run_one(idx: int, item: Dict[str, Any]) -> Dict[str, Any]:
+            out = dict(item)
+            if idx >= cap:
+                return out
+            async with sem:
+                blocks = await self.enrich_item(out, profile, history_tool=history_tool)
+            if blocks:
+                out["enriched_blocks"] = blocks
+            return out
+
+        return list(await asyncio.gather(*[_run_one(i, it) for i, it in enumerate(items)]))
 
     async def _fallback_content(self, context: Dict[str, Any], items_text: str = "") -> Dict[str, Any]:
         data = context.get("data", {})
@@ -893,71 +1291,193 @@ class AIService:
         top_p: Optional[float] = None,
         frequency_penalty: Optional[float] = None,
         presence_penalty: Optional[float] = None,
+        tier: str = "enrich",
+        system_prompt: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if not settings.OPENAI_API_KEY:
+        tier_cfg = self._resolve_tier_config(tier)
+        api_key = tier_cfg["api_key"]
+        base_url = tier_cfg["base_url"]
+        resolved_model = model or tier_cfg["model"]
+        think = tier_cfg["think"]
+
+        if not api_key:
             logger.warning("OpenAI API密钥未配置")
             return {"success": False, "error": "OpenAI API密钥未配置"}
 
-        try:
-            import openai
-            client = openai.AsyncOpenAI(
+        result = await self._invoke_llm_endpoint(
+            prompt=prompt,
+            api_key=api_key,
+            base_url=base_url,
+            model=resolved_model,
+            think=think,
+            tier=tier,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
+            system_prompt=system_prompt,
+        )
+        if result.get("success"):
+            return result
+
+        # 若独立配置的 ENRICH/SCORING 端点临时不可用，自动回退到主 OPENAI_* 端点
+        if tier_cfg.get("is_fallback_eligible") and settings.OPENAI_API_KEY:
+            logger.warning(
+                f"LLM 分层端点({tier}: {base_url})失败，回退至默认端点({settings.OPENAI_BASE_URL}): {result.get('error')}"
+            )
+            return await self._invoke_llm_endpoint(
+                prompt=prompt,
                 api_key=settings.OPENAI_API_KEY,
                 base_url=settings.OPENAI_BASE_URL,
+                model=model or settings.OPENAI_MODEL,
+                think=settings.SCORING_THINK if tier == "scoring" else settings.OLLAMA_THINK,
+                tier=f"{tier}_fallback",
+                max_tokens=max_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                frequency_penalty=frequency_penalty,
+                presence_penalty=presence_penalty,
+                system_prompt=system_prompt,
+            )
+        return result
+
+    async def _invoke_llm_endpoint(
+        self,
+        *,
+        prompt: str,
+        api_key: str,
+        base_url: str,
+        model: str,
+        think: bool,
+        tier: str = "enrich",
+        max_tokens: Optional[int] = None,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
+        system_prompt: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        cap_key = (base_url, model)
+        try:
+            import openai
+
+            is_ollama = is_ollama_endpoint(base_url, api_key)
+            full_prompt_for_native = (
+                f"{system_prompt}\n\n{prompt}" if system_prompt else prompt
+            )
+
+            # 关闭思考且目标为 Ollama 时走原生 /api/generate + think=false，reasoning 模型秒回
+            if is_ollama and not think:
+                native = await self._call_ollama_generate(
+                    full_prompt_for_native,
+                    max_tokens,
+                    temperature=temperature,
+                    model=model,
+                    top_p=top_p,
+                    base_url=base_url,
+                    think=False,
+                )
+                if native.get("success"):
+                    record_ai_usage(tier, model)
+                    return native
+
+            client = openai.AsyncOpenAI(
+                api_key=api_key,
+                base_url=base_url,
                 timeout=120.0,
             )
 
-            kwargs = dict(
-                model=model or settings.OPENAI_MODEL,
-                messages=[{"role": "user", "content": prompt}],
-                max_tokens=max_tokens or settings.OPENAI_MAX_TOKENS,
-                temperature=temperature if temperature is not None else settings.OPENAI_TEMPERATURE,
-            )
-            if top_p is not None:
-                kwargs["top_p"] = top_p
-            if frequency_penalty is not None:
-                kwargs["frequency_penalty"] = frequency_penalty
-            if presence_penalty is not None:
-                kwargs["presence_penalty"] = presence_penalty
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": prompt})
 
-            # 关闭思考时走 Ollama 原生接口：reasoning 模型(qwen3.5)在 /v1/chat/completions
-            # 会把 token 全耗在 reasoning 上导致 content 为空，原生接口 think=false 可秒回
-            if not settings.OLLAMA_THINK:
-                native = await self._call_ollama_generate(
-                    prompt, max_tokens, temperature=temperature, model=model, top_p=top_p)
-                if native.get("success"):
-                    return native
+            token_limit = max_tokens or settings.OPENAI_MAX_TOKENS
+            temp_val = temperature if temperature is not None else settings.OPENAI_TEMPERATURE
 
-            response = await client.chat.completions.create(**kwargs)
+            def _build_kwargs() -> Dict[str, Any]:
+                kw: Dict[str, Any] = {"model": model, "messages": messages}
+                if cap_key in self._use_max_completion_tokens or _model_prefers_max_completion_tokens(model):
+                    kw["max_completion_tokens"] = token_limit
+                else:
+                    kw["max_tokens"] = token_limit
+                if cap_key not in self._unsupported_temperature:
+                    kw["temperature"] = temp_val
+                if top_p is not None:
+                    kw["top_p"] = top_p
+                if frequency_penalty is not None:
+                    kw["frequency_penalty"] = frequency_penalty
+                if presence_penalty is not None:
+                    kw["presence_penalty"] = presence_penalty
+                return kw
 
-            content = (response.choices[0].message.content or "").strip()
-            if not content:
-                # For reasoning models (like qwen3.5 via Ollama) that output thinking in
-                # reasoning field and leave content empty, skip extraction and use generate API
+            try:
+                response = await client.chat.completions.create(**_build_kwargs())
+            except Exception as exc:
+                adapted = False
+                if _is_temperature_unsupported(exc):
+                    self._unsupported_temperature.add(cap_key)
+                    adapted = True
+                if _is_token_limit_unsupported(exc):
+                    self._use_max_completion_tokens.add(cap_key)
+                    adapted = True
+                if adapted:
+                    logger.info(f"检测到模型参数兼容性约束 ({model})，已记忆并自动适配重试")
+                    response = await client.chat.completions.create(**_build_kwargs())
+                else:
+                    raise
+
+            content = strip_think_tags((response.choices[0].message.content or "").strip())
+            if not content and is_ollama:
                 fallback = await self._call_ollama_generate(
-                    prompt, max_tokens, temperature=temperature, model=model, top_p=top_p)
+                    full_prompt_for_native,
+                    max_tokens,
+                    temperature=temperature,
+                    model=model,
+                    top_p=top_p,
+                    base_url=base_url,
+                    think=think,
+                )
                 if fallback.get("success"):
+                    record_ai_usage(tier, model)
                     return fallback
 
-            return {
-                "success": True,
-                "content": content,
-                "usage": {
+            usage = None
+            if getattr(response, "usage", None) is not None:
+                usage = {
                     "prompt_tokens": response.usage.prompt_tokens,
                     "completion_tokens": response.usage.completion_tokens,
                     "total_tokens": response.usage.total_tokens,
-                },
+                }
+                record_ai_usage(
+                    tier,
+                    model,
+                    prompt_tokens=response.usage.prompt_tokens or 0,
+                    completion_tokens=response.usage.completion_tokens or 0,
+                    total_tokens=response.usage.total_tokens,
+                )
+            else:
+                record_ai_usage(tier, model)
+            return {
+                "success": True,
+                "content": content,
+                "usage": usage,
             }
         except Exception as e:
-            logger.error(f"调用OpenAI API失败: {e}")
+            record_ai_error(tier, model)
+            logger.error(f"调用OpenAI API失败 ({base_url}, model={model}): {e}")
             return {"success": False, "error": f"调用OpenAI API失败: {str(e)}"}
 
     async def _call_ollama_generate(self, prompt: str, max_tokens: Optional[int] = None,
                                     temperature: Optional[float] = None,
                                     model: Optional[str] = None,
-                                    top_p: Optional[float] = None) -> Dict[str, Any]:
+                                    top_p: Optional[float] = None,
+                                    base_url: Optional[str] = None,
+                                    think: Optional[bool] = None) -> Dict[str, Any]:
         try:
             import urllib.request
-            base = settings.OPENAI_BASE_URL.rstrip("/")
+            base = (base_url or settings.OPENAI_BASE_URL).rstrip("/")
             if base.endswith("/v1"):
                 base = base[:-3]
             elif base.endswith("/v1/"):
@@ -975,7 +1495,8 @@ class AIService:
                 "stream": False,
                 "options": options,
             }
-            if not settings.OLLAMA_THINK:
+            effective_think = settings.OLLAMA_THINK if think is None else think
+            if not effective_think:
                 payload_data["think"] = False
             payload = json.dumps(payload_data).encode()
             req = urllib.request.Request(ollama_url, data=payload, headers={"Content-Type": "application/json"})

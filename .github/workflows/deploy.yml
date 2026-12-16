@@ -1,7 +1,11 @@
-name: Deploy to Production
+name: CI, Release & Deploy
 
 on:
   push:
+    branches: [main]
+    tags:
+      - 'v*'
+  pull_request:
     branches: [main]
   workflow_dispatch:
 
@@ -26,54 +30,43 @@ jobs:
       - name: Run tests
         run: python -m pytest tests/ -v
 
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" \
+            --title "Release $TAG" \
+            --generate-notes
+
   deploy:
-    name: Deploy to Server
+    name: Deploy to Local WSL Server (Manual)
     runs-on: self-hosted
     needs: test
+    if: github.event_name == 'workflow_dispatch'
     steps:
-      - name: Pull latest code and restart
+      - name: Pull latest code and restart systemd service
         working-directory: /mnt/e/ai-subscription-assistant
         run: |
           set -e
           echo "=== Pulling latest code ==="
           git pull origin main
 
-          echo ""
-          echo "=== Building Docker images ==="
-          docker compose build
+          echo "=== Restarting ai-subscription.service ==="
+          sudo systemctl restart ai-subscription.service
+          sleep 3
 
-          echo ""
-          echo "=== Restarting services ==="
-          # Kill existing server on port 8000
-          docker compose down 2>/dev/null || true
-          docker compose up -d
-
-          echo ""
           echo "=== Waiting for health check ==="
-          sleep 15
-          curl -sf http://localhost:8000/api/v1/health/liveness || {
-            echo "Health check failed. Showing logs:"
-            docker compose logs --tail=30 app
-            exit 1
-          }
-
-          echo ""
-          echo "=== Cleaning up old images ==="
-          docker image prune -f
-
-          echo ""
-          echo "=== Deployment completed! ==="
-
-      - name: Verify deployment
-        working-directory: /mnt/e/ai-subscription-assistant
-        run: |
-          echo "=== Service Status ==="
-          docker compose ps
-
-          echo ""
-          echo "=== Health Check ==="
-          curl -s http://localhost:8000/api/v1/health/ | python3 -m json.tool
-
-          echo ""
-          echo "=== Recent Logs ==="
-          docker compose logs --tail=10 app
+          curl -sf http://127.0.0.1:8000/api/v1/health/ | python3 -m json.tool

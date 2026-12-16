@@ -98,7 +98,7 @@
 | 层级 | 技术 |
 |------|------|
 | 框架 | FastAPI (Python 3.11+) |
-| AI | Ollama (deepseek-r1 / qwen3.5 等本地模型) |
+| AI | Ollama (qwen3.5:9b，可通过 `OPENAI_MODEL` 切换任意本地模型) |
 | 队列 | Redis 7 (Alpine) |
 | 推送 | Telegram Bot API (InlineKeyboard, sendMediaGroup, editMessageText) |
 | 调度 | APScheduler (AsyncIOScheduler) |
@@ -264,7 +264,9 @@ python3 -m pytest tests/ -v
 | `LINGOWHALE_USE_AI` | true | 语鲸日报是否启用 AI 摘要（设为 `false` 可跳过 AI 生成，直接发送原始内容） |
 | `OPENAI_API_KEY` | — | Ollama/OpenAI API 密钥 |
 | `OPENAI_BASE_URL` | http://localhost:11434/v1/ | Ollama 端点 |
-| `OPENAI_MODEL` | deepseek-r1:14b | 模型名称 |
+| `OPENAI_MODEL` | qwen3.5:9b | 模型名称（本地 Ollama） |
+| `EMBEDDING_MODEL` | qwen3-embedding:8b | RAG 向量模型；修改后需同步改 `EMBEDDING_DIM` |
+| `EMBEDDING_DIM` | 4096 | 向量维度，与模型不匹配时启动会自动重建索引 |
 | `OPENAI_MAX_TOKENS` | 500 | 最大生成 Token |
 | `OPENAI_TEMPERATURE` | 0.7 | 默认温度 |
 | `OLLAMA_THINK` | true | Ollama 思考模式开关。设 `false` 走原生 `/api/generate` 且 `think=false`，reasoning 模型（qwen3.5）秒级返回，摘要类任务推荐关闭 |

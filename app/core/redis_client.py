@@ -65,6 +65,62 @@ class RedisClient:
         except Exception as e:
             logger.error(f"获取订阅队列失败: {e}")
             return None
+
+    async def dequeue_subscription_reliable(self) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """使用 LMOVE 原子移入 processing 队列，防止进程崩溃丢失在途任务。"""
+        if not self.redis:
+            return None, None
+        proc_key = f"{settings.REDIS_SUBSCRIPTION_QUEUE}:processing"
+        try:
+            if hasattr(self.redis, "lmove"):
+                raw = await self.redis.lmove(
+                    settings.REDIS_SUBSCRIPTION_QUEUE, proc_key, "RIGHT", "LEFT"
+                )
+            else:
+                raw = await self.redis.rpop(settings.REDIS_SUBSCRIPTION_QUEUE)
+            if not raw:
+                return None, None
+            return json.loads(raw), raw
+        except json.JSONDecodeError as e:
+            logger.error(f"可靠出队 JSON 解析失败: {e}")
+            if raw:
+                await self.ack_subscription(raw)
+            return None, None
+        except Exception as e:
+            logger.error(f"可靠出队失败: {e}")
+            return None, None
+
+    async def ack_subscription(self, raw_payload: Optional[str]) -> bool:
+        """确认任务处理完成，从 processing 队列移除。"""
+        if not raw_payload or not self.redis:
+            return False
+        proc_key = f"{settings.REDIS_SUBSCRIPTION_QUEUE}:processing"
+        try:
+            await self.redis.lrem(proc_key, 1, raw_payload)
+            return True
+        except Exception as e:
+            logger.warning(f"ACK 订阅任务失败: {e}")
+            return False
+
+    async def recover_inflight_subscriptions(self) -> int:
+        """服务重启时将上次异常中断遗留在 processing 队列的任务放回主队列。"""
+        if not self.redis or not hasattr(self.redis, "lmove"):
+            return 0
+        proc_key = f"{settings.REDIS_SUBSCRIPTION_QUEUE}:processing"
+        recovered = 0
+        try:
+            while True:
+                moved = await self.redis.lmove(
+                    proc_key, settings.REDIS_SUBSCRIPTION_QUEUE, "RIGHT", "LEFT"
+                )
+                if not moved:
+                    break
+                recovered += 1
+            if recovered:
+                logger.info(f"已从 processing 队列恢复 {recovered} 条未完成订阅任务")
+        except Exception as e:
+            logger.warning(f"恢复 processing 队列任务失败: {e}")
+        return recovered
     
     async def enqueue_notification(self, notification_data: Dict[str, Any]) -> bool:
         """将通知任务加入队列"""

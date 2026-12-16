@@ -4,42 +4,28 @@ from app.services.ai_service import AIService, STYLE_PRESETS, LINGOWHALE_STYLE_P
 
 
 class TestModelSelection:
-    def test_get_model_for_type_news_returns_qwen3_8b(self):
-        model = AIService._get_model_for_type("news")
-        assert model == "qwen3:8b"
-
-    def test_get_model_for_type_folo_returns_qwen3_8b(self):
-        model = AIService._get_model_for_type("folo")
-        assert model == "qwen3:8b"
-
-    def test_get_model_for_type_lingowhale_returns_qwen3_8b(self):
-        model = AIService._get_model_for_type("lingowhale")
-        assert model == "qwen3:8b"
-
-    def test_get_model_for_type_unknown_returns_default(self):
-        model = AIService._get_model_for_type("unknown_type")
-        assert model == "qwen3:8b"
-
-    def test_get_model_for_type_config_override(self):
-        model = AIService._get_model_for_type("news", {"model": "custom-model"})
-        assert model == "custom-model"
-
-    def test_get_model_for_type_empty_config_uses_default(self):
-        model = AIService._get_model_for_type("news", {})
-        assert model == "qwen3:8b"
-
-    def test_get_fallback_model_news_returns_qwen3_4b(self):
-        fb = AIService._get_fallback_model("news")
-        assert fb == "qwen3:4b"
-
-    def test_get_fallback_model_config_override_returns_global_default(self):
-        fb = AIService._get_fallback_model("news", {"model": "custom"})
+    def test_model_comes_from_settings_not_hardcoded(self):
+        """模型名必须来自 settings，不允许在代码里写死。"""
         from app.core.config import settings
-        assert fb == settings.OPENAI_MODEL
+        assert settings.OPENAI_MODEL
+        assert ":" in settings.OPENAI_MODEL or settings.OPENAI_MODEL  # 非空即可
 
-    def test_get_fallback_model_unknown_type(self):
-        fb = AIService._get_fallback_model("unknown_type")
-        assert fb == "qwen3:4b"
+    def test_embedding_model_comes_from_settings(self):
+        from app.core.config import settings
+        assert settings.EMBEDDING_MODEL
+        assert settings.EMBEDDING_DIM > 0
+
+    def test_no_hardcoded_model_names_in_ai_service(self):
+        """ai_service.py 中不应再出现 qwen3:8b / qwen3:4b 等硬编码模型名。"""
+        with open("app/services/ai_service.py") as f:
+            content = f.read()
+        assert '"qwen3:8b"' not in content
+        assert '"qwen3:4b"' not in content
+
+    def test_no_hardcoded_embedding_model_in_rag_service(self):
+        with open("app/services/rag_service.py") as f:
+            content = f.read()
+        assert '"qwen3-embedding:8b"' not in content
 
 
 class TestSamplingParams:
