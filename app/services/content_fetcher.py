@@ -1262,6 +1262,88 @@ def render_lingowhale_categorized_text(items: list) -> str:
     return "\n".join(lines).rstrip()
 
 
+def flatten_lingowhale_dailies_to_items(
+    daily_items: list,
+    source_name: str = "语鲸日报",
+) -> list:
+    """将语鲸日报列表（嵌套 theme_groups）拆平为标准单篇条目，供综合资讯池跨源去重与统一评分。"""
+    flat: list = []
+    for daily in daily_items or []:
+        daily_id = (daily.get("daily_id") or "").strip()
+        published_at = daily.get("published_at")
+        theme_groups = daily.get("theme_groups") or []
+        if not theme_groups and daily.get("blocks"):
+            theme_groups = _build_lingowhale_theme_groups(daily, daily_id=daily_id)
+
+        if not theme_groups:
+            title = (daily.get("title") or "").strip()
+            summary = (daily.get("summary") or daily.get("rec_reason") or "").strip()
+            if title or summary:
+                flat.append({
+                    "title": title or source_name,
+                    "url": "",
+                    "summary": summary,
+                    "content": summary,
+                    "image": daily.get("image") or "",
+                    "feed_title": source_name,
+                    "source_type": "lingowhale",
+                    "daily_id": daily_id,
+                    "published_at": published_at,
+                })
+            continue
+
+        for grp in theme_groups:
+            theme = (grp.get("theme") or "").strip()
+            for e in grp.get("entries") or []:
+                title = (e.get("full_title") or e.get("title") or "").strip()
+                body = (e.get("content") or "").strip()
+                full_content = (e.get("full_content") or "").strip()
+                content_html = (e.get("content_html") or "").strip()
+                orig_url = (e.get("orig_url") or "").strip()
+                reader_url = (e.get("url") or "").strip()
+                primary_url = orig_url or reader_url
+                viewpoints = [str(v).strip() for v in (e.get("viewpoints") or []) if str(v).strip()]
+                author = (e.get("author") or e.get("source") or "").strip()
+                entry_id = (e.get("entry_id") or "").strip()
+
+                if not title and not body and not full_content:
+                    continue
+                heading = title or body[:80]
+                if viewpoints:
+                    brief = "；".join(viewpoints[:3])
+                elif body:
+                    brief = body
+                else:
+                    brief = full_content[:300]
+
+                item: Dict[str, Any] = {
+                    "title": heading,
+                    "url": primary_url,
+                    "link": primary_url,
+                    "summary": brief,
+                    "content": full_content or body or brief,
+                    "image": (e.get("image") or "").strip(),
+                    "author": author,
+                    "feed_title": f"{source_name} · {theme}" if theme else source_name,
+                    "source_type": "lingowhale",
+                    "category": theme or "lingowhale",
+                    "ai_tags": [theme] if theme else [],
+                    "published_at": published_at,
+                }
+                if content_html:
+                    item["content_html"] = content_html
+                if viewpoints:
+                    item["viewpoints"] = viewpoints
+                if reader_url and orig_url and reader_url != orig_url:
+                    item["fallback_url"] = reader_url
+                if entry_id:
+                    item["lingowhale_entry_id"] = entry_id
+                if daily_id:
+                    item["lingowhale_daily_id"] = daily_id
+                flat.append(item)
+    return flat
+
+
 def _flatten_lingowhale_detail_to_summary(
     inner: Dict[str, Any], fallback: str = "",
 ) -> str:

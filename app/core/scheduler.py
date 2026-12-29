@@ -8,6 +8,7 @@ from typing import List, Dict, Any
 from app.core.config import settings
 from app.core.redis_client import redis_client
 from app.core.run_store import run_store
+from app.models.subscription import get_subscription_pool_id
 from app.services.subscription_service import SubscriptionService
 from app.services.content_fetcher import mark_folo_read
 from app.services.notification_service import NotificationService, _build_failure_message_text, strip_content_html
@@ -259,10 +260,12 @@ class Scheduler:
                     max_items = int(max_items_raw) if max_items_raw else None
                     category_limits = sub_config.get("category_limits")
                     default_cat_limit = sub_config.get("default_category_limit")
+                    source_limits = sub_config.get("source_limits")
+                    default_source_limit = sub_config.get("default_source_limit")
                     enable_scoring = bool(sub_config.get("enable_scoring", False)) or (score_threshold is not None)
                     enable_topic_dedup = bool(sub_config.get("topic_dedup", False))
                     enable_enrichment = bool(sub_config.get("enable_enrichment", False))
-                    scorable_types = {"news", "rss", "folo", "lingowhale"}
+                    scorable_types = {"news", "rss", "folo", "lingowhale", "digest_pool"}
                     payload_items = notification_payload.get("items") or []
 
                     if payload_items:
@@ -279,14 +282,26 @@ class Scheduler:
                     ):
                         working_items = list(payload_items)
                         raw_total_count = len(working_items)
-                        all_folo_entries = [
-                            {"entry_id": it.get("entry_id"), "title": it.get("title", "")}
-                            for it in working_items
-                            if it.get("entry_id")
-                        ] if sub_type == "folo" else []
+                        if sub_type == "folo":
+                            all_folo_entries = [
+                                {"entry_id": it.get("entry_id"), "title": it.get("title", ""), "folo_token": it.get("folo_token") or sub_config.get("folo_token") or ""}
+                                for it in working_items
+                                if it.get("entry_id")
+                            ]
+                        elif sub_type == "digest_pool":
+                            all_folo_entries = list(notification_payload.get("all_folo_entries") or [])
+                        else:
+                            all_folo_entries = []
 
                         def _item_identity(it: Dict[str, Any]) -> str:
-                            return str(it.get("entry_id") or it.get("url") or it.get("link") or it.get("title") or "")
+                            return str(
+                                it.get("entry_id")
+                                or it.get("lingowhale_entry_id")
+                                or it.get("url")
+                                or it.get("link")
+                                or it.get("title")
+                                or ""
+                            )
 
                         def _compact_passed(items_pool: List[Dict[str, Any]], selected_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                             selected_ids = {_item_identity(it) for it in selected_list}
@@ -302,6 +317,8 @@ class Scheduler:
                                     "url": it.get("url") or it.get("link", ""),
                                     "author": it.get("author", ""),
                                     "feed_title": it.get("feed_title", ""),
+                                    "origin_sub_name": it.get("origin_sub_name", ""),
+                                    "merged_sources": list(it.get("merged_sources") or []),
                                     "ai_score": it.get("ai_score"),
                                     "ai_reason": it.get("ai_reason", ""),
                                     "ai_item_summary": it.get("ai_item_summary", ""),
@@ -337,6 +354,8 @@ class Scheduler:
                                 max_items=max_items,
                                 category_limits=category_limits if isinstance(category_limits, dict) else None,
                                 default_category_limit=int(default_cat_limit) if default_cat_limit else None,
+                                source_limits=source_limits if isinstance(source_limits, dict) else None,
+                                default_source_limit=int(default_source_limit) if default_source_limit else None,
                             )
                             passed_items = _compact_passed(scored_all, working_items)
                             await run_store.save_stage(
@@ -361,18 +380,24 @@ class Scheduler:
                                 f"threshold={score_threshold}, max_items={max_items}, topic_dedup={enable_topic_dedup})"
                             )
                             if not working_items and not sub_config.get("notify_when_filtered_empty"):
-                                # Folo 订阅全部未达标时默认仍标记已读，避免下轮重复拉取与重复评分死循环
+                                # Folo / 综合资讯池中的 Folo 订阅全部未达标时默认仍标记已读，避免下轮重复拉取与重复评分死循环
                                 if (
-                                    sub_type == "folo"
+                                    sub_type in ("folo", "digest_pool")
                                     and all_folo_entries
                                     and bool(sub_config.get("folo_mark_passed_read", True))
                                 ):
-                                    folo_token = sub_config.get("folo_token") or None
-                                    all_eids = [e["entry_id"] for e in all_folo_entries if e.get("entry_id")]
-                                    if all_eids:
-                                        asyncio.ensure_future(mark_folo_read(all_eids, token=folo_token))
+                                    by_token: Dict[str, List[str]] = {}
+                                    for e in all_folo_entries:
+                                        eid = e.get("entry_id")
+                                        if not eid:
+                                            continue
+                                        tok = e.get("folo_token") or sub_config.get("folo_token") or ""
+                                        by_token.setdefault(tok, []).append(eid)
+                                    for tok, eids in by_token.items():
+                                        asyncio.ensure_future(mark_folo_read(eids, token=tok or None))
+                                    if by_token:
                                         logger.info(
-                                            f"Folo 订阅 {subscription_id} 全部 {len(all_eids)} 条未达阈值，已自动标记已读避免重复评分"
+                                            f"订阅 {subscription_id} 全部 {sum(len(v) for v in by_token.values())} 条 Folo 内容未达阈值，已自动标记已读避免重复评分"
                                         )
                                 logger.info(f"订阅 {subscription_id} 所有条目均未达到评分阈值，跳过本次推送")
                                 return
@@ -382,12 +407,20 @@ class Scheduler:
                                 working_items = await deduplicate_items_by_topic(
                                     working_items, self.ai_service
                                 )
-                            if category_limits or default_cat_limit or (max_items and len(working_items) > max_items):
+                            if (
+                                category_limits
+                                or default_cat_limit
+                                or source_limits
+                                or default_source_limit
+                                or (max_items and len(working_items) > max_items)
+                            ):
                                 working_items = apply_balanced_digest(
                                     working_items,
                                     max_items=max_items,
                                     category_limits=category_limits if isinstance(category_limits, dict) else None,
                                     default_category_limit=int(default_cat_limit) if default_cat_limit else None,
+                                    source_limits=source_limits if isinstance(source_limits, dict) else None,
+                                    default_source_limit=int(default_source_limit) if default_source_limit else None,
                                 )
                             if len(working_items) != raw_total_count:
                                 passed_items = _compact_passed(original_pool, working_items)
@@ -668,6 +701,14 @@ class Scheduler:
             from datetime import datetime
 
             subs = await redis_client.get_all_cron_subscriptions()
+            # 收集处于启用状态的综合资讯池 ID：已归属启用中池子的图文子源不再单独定时触发（多媒体与独立订阅除外）
+            active_pool_ids = set()
+            for sub in subs:
+                sdata = sub.get("data") or {}
+                if sdata.get("type") == "digest_pool":
+                    pid = str((sdata.get("config") or {}).get("pool_id") or "default").strip() or "default"
+                    active_pool_ids.add(pid)
+
             now = datetime.now()
             for sub in subs:
                 cron_expr = sub.get("cron")
@@ -682,6 +723,12 @@ class Scheduler:
 
                 subscription_data = sub.get("data")
                 if subscription_data:
+                    member_pool_id = get_subscription_pool_id(subscription_data)
+                    if member_pool_id and member_pool_id in active_pool_ids:
+                        logger.info(
+                            f"图文订阅 {sub['subscription_id']} 已归属综合资讯池 '{member_pool_id}'，跳过单独定时推送"
+                        )
+                        continue
                     logger.info(f"定时触发订阅: {sub['subscription_id']} ({cron_expr})")
                     await redis_client.enqueue_subscription(subscription_data)
                     await redis_client.set_subscription_status(

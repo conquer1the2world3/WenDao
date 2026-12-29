@@ -18,7 +18,15 @@ from app.services.presets import (
 )
 from app.services.subscription_service import SubscriptionService
 from app.core.redis_client import redis_client
-from app.models.subscription import Subscription, SubscriptionStatus
+from app.models.subscription import (
+    NotificationMethod,
+    Subscription,
+    SubscriptionStatus,
+    SubscriptionTrack,
+    SubscriptionType,
+    classify_subscription_track,
+    get_subscription_pool_id,
+)
 from app.api.auth import require_api_key
 
 logger = logging.getLogger(__name__)
@@ -348,4 +356,132 @@ async def retry_subscription(subscription_id: str, _=Depends(require_api_key)):
     return {
         "message": "订阅已加入重试队列",
         "subscription_id": subscription_id
+    }
+
+
+class PoolSetupRequest(BaseModel):
+    pool_name: str = Field("每日综合资讯池", max_length=100, description="综合资讯池订阅名称")
+    pool_id: str = Field("default", max_length=50, description="资讯池标识")
+    cron_expression: str = Field("0 8 * * *", description="统一汇总 Cron 表达式")
+    ai_style: str = Field("detailed", description="AI 简报风格")
+    score_threshold: float = Field(6.0, ge=0, le=10, description="统一评分阈值")
+    max_items: int = Field(15, ge=1, le=50, description="每次推送精选条数上限")
+    default_source_limit: int = Field(5, ge=1, le=30, description="单个数据源最多入选条数（防霸屏）")
+    enrich_top_n: int = Field(6, ge=1, le=20, description="Pass-2 深度富化条目数")
+    scoring_rubric: Optional[str] = Field(None, description="全池共用自定义评分标准")
+    source_ids: Optional[List[str]] = Field(None, description="显式加入池子的订阅 ID；留空则自动纳入所有图文资讯类订阅")
+    trigger_now: bool = Field(False, description="是否立即触发一次资讯池运行")
+
+
+@router.post("/pool/setup", response_model=dict)
+async def setup_digest_pool(req: PoolSetupRequest, _=Depends(require_api_key)):
+    """一键组建/更新综合资讯池：自动将图文资讯类订阅纳入池中（多媒体播客/视频/图集与提醒类保持独立）。"""
+    pool_id = (req.pool_id or "default").strip() or "default"
+    all_ids = await redis_client.get_all_subscription_ids()
+    target_set = set(req.source_ids or [])
+
+    existing_pool_sub: Optional[Subscription] = None
+    bound_sources: List[Dict[str, Any]] = []
+    skipped_multimedia: List[Dict[str, Any]] = []
+    skipped_utility: List[Dict[str, Any]] = []
+
+    for sid in all_ids:
+        raw = await redis_client.get_subscription_data(sid)
+        if not raw:
+            continue
+        try:
+            sub = Subscription.from_dict(raw)
+        except (ValueError, KeyError):
+            continue
+
+        cfg = dict(sub.config or {})
+        if sub.type == SubscriptionType.DIGEST_POOL and str(cfg.get("pool_id") or "default").strip() == pool_id:
+            existing_pool_sub = sub
+            continue
+
+        track = classify_subscription_track(sub.type, cfg)
+        if track == SubscriptionTrack.MULTIMEDIA:
+            skipped_multimedia.append({"id": sub.id, "name": sub.name, "track": track.value})
+            continue
+        if track != SubscriptionTrack.POOL_SOURCE:
+            skipped_utility.append({"id": sub.id, "name": sub.name, "track": track.value})
+            continue
+        if target_set and sub.id not in target_set:
+            continue
+        if sub.status in (SubscriptionStatus.PAUSED, SubscriptionStatus.CANCELLED):
+            continue
+
+        cfg["pool_id"] = pool_id
+        cfg.pop("pool_role", None)
+        sub.config = cfg
+        sub.updated_at = datetime.now()
+        await redis_client.save_subscription_data(sub.id, sub.to_dict())
+        if sub.cron_expression:
+            await redis_client.save_cron_subscription(
+                sub.id, sub.cron_expression, _build_subscription_payload(sub)
+            )
+        bound_sources.append({
+            "id": sub.id,
+            "name": sub.name,
+            "type": sub.type.value,
+            "pool_id": pool_id,
+        })
+
+    pool_config: Dict[str, Any] = {
+        "pool_id": pool_id,
+        "profile": "folo-article",
+        "score_threshold": req.score_threshold,
+        "max_items": req.max_items,
+        "default_source_limit": req.default_source_limit,
+        "dedup_seen": True,
+        "topic_dedup": True,
+        "enable_scoring": True,
+        "enable_enrichment": True,
+        "enrich_top_n": req.enrich_top_n,
+    }
+    if req.scoring_rubric:
+        pool_config["scoring_rubric"] = req.scoring_rubric
+
+    if existing_pool_sub is None:
+        pool_sub = Subscription(
+            id=str(uuid.uuid4()),
+            name=req.pool_name,
+            description="跨源图文资讯综合池（已将多媒体与工具提醒分离）",
+            type=SubscriptionType.DIGEST_POOL,
+            status=SubscriptionStatus.ACTIVE,
+            config=pool_config,
+            notification_method=NotificationMethod.TELEGRAM,
+            cron_expression=req.cron_expression or None,
+            ai_style=req.ai_style,
+            tags=["digest_pool", pool_id],
+        )
+        created_new = True
+    else:
+        pool_sub = existing_pool_sub
+        merged_cfg = dict(pool_sub.config or {})
+        merged_cfg.update(pool_config)
+        pool_sub.name = req.pool_name
+        pool_sub.config = merged_cfg
+        pool_sub.cron_expression = req.cron_expression or None
+        pool_sub.ai_style = req.ai_style
+        if pool_sub.status in (SubscriptionStatus.PAUSED, SubscriptionStatus.CANCELLED):
+            pool_sub.status = SubscriptionStatus.ACTIVE
+        pool_sub.updated_at = datetime.now()
+        created_new = False
+
+    await redis_client.save_subscription_data(pool_sub.id, pool_sub.to_dict())
+    await redis_client.set_subscription_status(pool_sub.id, pool_sub.status.value)
+    payload = _build_subscription_payload(pool_sub)
+    if pool_sub.cron_expression:
+        await redis_client.save_cron_subscription(pool_sub.id, pool_sub.cron_expression, payload)
+    if req.trigger_now:
+        await subscription_service.create_subscription(payload)
+
+    return {
+        "success": True,
+        "created": created_new,
+        "pool_subscription": pool_sub.to_dict(),
+        "bound_sources": bound_sources,
+        "skipped_multimedia": skipped_multimedia,
+        "skipped_utility": skipped_utility,
     }

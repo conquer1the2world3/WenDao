@@ -27,6 +27,57 @@ class SubscriptionType(str, Enum):
     FOLO = "folo"                   # Folo RSS 订阅
     LINGOWHALE = "lingowhale"       # 语鲸 (lingowhale.com) 每日专属日报
     RSS = "rss"                     # 通用 RSS 订阅（RSSHub / 任意 RSS/Atom 源）
+    DIGEST_POOL = "digest_pool"     # 综合图文资讯池（聚合多个图文订阅并跨源去重/统一评分推送）
+
+
+class SubscriptionTrack(str, Enum):
+    """订阅业务赛道分类：区分图文资讯池与独立多媒体/工具订阅"""
+    POOL_AGGREGATOR = "pool_aggregator"  # 综合资讯池主任务
+    POOL_SOURCE = "pool_source"          # 图文资讯采集源（可入池跨源去重）
+    MULTIMEDIA = "multimedia"            # 多媒体订阅（播客/视频/图集等，独立管线另算）
+    UTILITY = "utility"                  # 工具/事务订阅（提醒/天气/股票/监控等）
+
+
+_MULTIMEDIA_FOLO_VIEWS = frozenset({
+    "2", "3", "4",
+    "picture", "pictures", "image", "images",
+    "video", "videos",
+    "audio", "audios",
+})
+_POOL_SOURCE_TYPES = frozenset({"news", "rss", "folo", "lingowhale"})
+
+
+def classify_subscription_track(sub_type: Any, config: Optional[Dict[str, Any]] = None) -> SubscriptionTrack:
+    """将订阅按内容形态划分为：资讯池主任务 / 资讯池源 / 多媒体 / 工具提醒。"""
+    st = (sub_type.value if hasattr(sub_type, "value") else str(sub_type or "")).strip().lower()
+    cfg = config or {}
+    if st == "digest_pool":
+        return SubscriptionTrack.POOL_AGGREGATOR
+
+    explicit_track = str(cfg.get("track") or "").strip().lower()
+    if explicit_track == SubscriptionTrack.MULTIMEDIA.value:
+        return SubscriptionTrack.MULTIMEDIA
+    if explicit_track == SubscriptionTrack.UTILITY.value:
+        return SubscriptionTrack.UTILITY
+
+    if st == "folo":
+        view_raw = str(cfg.get("folo_view") or "").strip().lower()
+        if view_raw in _MULTIMEDIA_FOLO_VIEWS:
+            return SubscriptionTrack.MULTIMEDIA
+
+    if st in _POOL_SOURCE_TYPES:
+        return SubscriptionTrack.POOL_SOURCE
+    return SubscriptionTrack.UTILITY
+
+
+def get_subscription_pool_id(sub_data: Dict[str, Any]) -> str:
+    """返回订阅所属资讯池 ID；多媒体、工具类或显式 standalone 订阅始终返回空串。"""
+    cfg = sub_data.get("config") or {}
+    if classify_subscription_track(sub_data.get("type"), cfg) != SubscriptionTrack.POOL_SOURCE:
+        return ""
+    if str(cfg.get("pool_role") or "").strip().lower() == "standalone":
+        return ""
+    return str(cfg.get("pool_id") or "").strip()
 
 class NotificationMethod(str, Enum):
     """通知方式"""

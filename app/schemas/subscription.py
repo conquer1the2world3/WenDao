@@ -17,6 +17,7 @@ class SubscriptionTypeEnum(str, Enum):
     FOLO = "folo"
     LINGOWHALE = "lingowhale"
     RSS = "rss"
+    DIGEST_POOL = "digest_pool"
 
 class SubscriptionStatusEnum(str, Enum):
     """订阅状态枚举（Pydantic版本）"""

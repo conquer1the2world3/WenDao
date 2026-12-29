@@ -9,6 +9,7 @@ import aiohttp
 from app.core.config import settings
 from app.core.redis_client import redis_client, ttl_until_midnight
 from app.core.url_security import is_local_url
+from app.models.subscription import SubscriptionTrack, classify_subscription_track, get_subscription_pool_id
 from app.services.ai_service import AIService
 from app.services.notification_service import NotificationService, _build_audio_message_text
 from app.services.rag_service import rag_service
@@ -948,6 +949,7 @@ class TelegramPolling:
         await self._send_with_keyboard(chat_id, text, markup)
 
     TYPE_DISPLAY = {
+        "digest_pool": "综合资讯池",
         "news": "news",
         "folo": "folo",
         "lingowhale": "语鲸日报",
@@ -959,6 +961,29 @@ class TelegramPolling:
         "rss": "RSS订阅",
         "custom": "custom",
     }
+
+    @classmethod
+    def _format_track_label(cls, sub: Dict[str, Any]) -> str:
+        """返回带赛道分类的订阅展示标签（综合资讯池 / 池成员 / 多媒体 / 工具提醒）。"""
+        raw_type = str(sub.get("type") or "")
+        cfg = sub.get("config") or {}
+        track = classify_subscription_track(raw_type, cfg)
+        base = cls.TYPE_DISPLAY.get(raw_type, raw_type)
+        if track == SubscriptionTrack.POOL_AGGREGATOR:
+            return "🗂️ 综合资讯池"
+        if track == SubscriptionTrack.MULTIMEDIA:
+            fv = str(cfg.get("folo_view") or "").strip().lower()
+            if fv in ("4", "audio", "audios"):
+                return "🎧 多媒体·播客"
+            if fv in ("3", "video", "videos"):
+                return "🎬 多媒体·视频"
+            if fv in ("2", "picture", "pictures", "image", "images"):
+                return "🖼️ 多媒体·图集"
+            return f"🎬 多媒体·{base}"
+        if track == SubscriptionTrack.POOL_SOURCE:
+            pid = get_subscription_pool_id(sub)
+            return f"📰 {base}·池({pid})" if pid else base
+        return base
 
     async def _fetch_all_subscriptions(self) -> List[Dict[str, Any]]:
         data = await self._call_api("GET", "/api/v1/subscriptions/?page=1&page_size=100")
@@ -1005,7 +1030,7 @@ class TelegramPolling:
         for s in subs[:25]:
             sid = s.get("id", "")
             sname = str(s.get("name", "未命名"))[:20]
-            stype = self.TYPE_DISPLAY.get(s.get("type", ""), s.get("type", ""))
+            stype = self._format_track_label(s)
             icon = self.STATUS_ICON.get(s.get("status", ""), "•")
             cb = f"cfgs:{sid}" if op == "cfg" else f"act:{op}:{sid}"
             rows.append([{"text": f"{icon} {sname} [{stype}]", "callback_data": cb}])
@@ -1038,8 +1063,7 @@ class TelegramPolling:
         for s in page_items:
             sid = s["id"]
             name = html.escape(str(s.get("name", "未命名")), quote=False)
-            sub_type_raw = s.get("type", "?")
-            sub_type = self.TYPE_DISPLAY.get(sub_type_raw, sub_type_raw)
+            sub_type = self._format_track_label(s)
             style = s.get("ai_style", "normal")
             status = s.get("status", "unknown")
             icon = self.STATUS_ICON.get(status, "•")
@@ -1087,7 +1111,7 @@ class TelegramPolling:
     async def _render_sub_card(self, data: Dict[str, Any], banner: str = "") -> tuple[str, dict]:
         sid = data["id"]
         raw_type = data.get("type", "?")
-        type_display = self.TYPE_DISPLAY.get(raw_type, raw_type)
+        type_display = self._format_track_label(data)
         cron_display = data.get("cron_expression") or "无"
         status = data.get("status", "?")
         icon = self.STATUS_ICON.get(status, "•")
@@ -1545,28 +1569,29 @@ class TelegramPolling:
                 {
                     "inline_keyboard": [
                         [
+                            {"text": "🗂️ 综合资讯池", "callback_data": "subb:digest_pool"},
                             {"text": "📰 新闻(知乎/语鲸)", "callback_data": "subb:news"},
+                        ],
+                        [
                             {"text": "📡 Folo 时间线", "callback_data": "subb:folo"},
-                        ],
-                        [
                             {"text": "🔗 通用 RSS", "callback_data": "subb:rss"},
-                            {"text": "⏰ 定时提醒", "callback_data": "subb:reminder"},
                         ],
                         [
+                            {"text": "⏰ 定时提醒", "callback_data": "subb:reminder"},
                             {"text": "🌤️ 天气", "callback_data": "subb:weather"},
                             {"text": "📈 股票", "callback_data": "subb:stock"},
-                            {"text": "🛠️ 自定义", "callback_data": "subb:custom"},
                         ],
+                        [{"text": "🛠️ 自定义", "callback_data": "subb:custom"}],
                         [{"text": "❌ 取消创建", "callback_data": "subb:cancel"}],
                     ]
                 },
             )
 
         elif step == "ask_type":
-            type_map = {"1": "news", "2": "folo", "3": "weather", "4": "stock", "5": "reminder", "6": "custom", "7": "rss"}
+            type_map = {"1": "news", "2": "folo", "3": "weather", "4": "stock", "5": "reminder", "6": "custom", "7": "rss", "8": "digest_pool"}
             t = type_map.get(text.strip(), text.strip().lower())
-            if t not in ("news", "folo", "weather", "stock", "reminder", "custom", "rss"):
-                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / folo / weather / stock / reminder / custom / rss")
+            if t not in ("news", "folo", "weather", "stock", "reminder", "custom", "rss", "digest_pool"):
+                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1adigest_pool / news / folo / weather / stock / reminder / custom / rss")
                 return
             session["data"]["type"] = t
             if t == "reminder":
@@ -2020,6 +2045,7 @@ class TelegramPolling:
     _CFG_SHORT_TO_FIELD = {
         "st": "score_threshold",
         "mi": "max_items",
+        "sl": "default_source_limit",
         "ds": "dedup_seen",
         "es": "enable_scoring",
         "td": "topic_dedup",
@@ -2028,6 +2054,7 @@ class TelegramPolling:
         "lwai": "lingowhale_use_ai",
         "lwft": "lingowhale_fetch_full_text",
         "fmp": "folo_mark_passed_read",
+        "pool": "pool_id",
         "style": "ai_style",
         "cron": "cron_expression",
         "rl": "rss_limit",
@@ -2115,6 +2142,9 @@ class TelegramPolling:
         cron = sub.get("cron_expression") or "未设置"
         notify = str(sub.get("notification_method", "telegram"))
         cfg = sub.get("config") or {}
+        track = classify_subscription_track(sub_type, cfg)
+        track_label = self._format_track_label(sub)
+        pool_id = get_subscription_pool_id(sub)
         is_lingowhale = sub_type == "lingowhale" or (
             sub_type == "news" and cfg.get("source") == "lingowhale_daily"
         )
@@ -2122,7 +2152,8 @@ class TelegramPolling:
         threshold = cfg.get("score_threshold")
         enable_scoring = bool(cfg.get("enable_scoring", False)) or (threshold is not None)
         max_items = cfg.get("max_items")
-        dedup_seen = bool(cfg.get("dedup_seen", False))
+        default_source_limit = cfg.get("default_source_limit")
+        dedup_seen = bool(cfg.get("dedup_seen", sub_type == "digest_pool"))
         topic_dedup = bool(cfg.get("topic_dedup", False))
         enable_enrichment = bool(cfg.get("enable_enrichment", False))
         extract_full_text = bool(cfg.get("extract_full_text", False))
@@ -2133,8 +2164,18 @@ class TelegramPolling:
             lines.append(f"{banner}\n")
         lines.extend([
             f"⚙️ <b>订阅配置：{name}</b>",
-            f"类型: <code>{html.escape(sub_type, quote=False)}</code> | 风格: <code>{html.escape(ai_style, quote=False)}</code> | 通知: <code>{html.escape(notify, quote=False)}</code>",
+            f"分类: <code>{html.escape(track_label, quote=False)}</code> | 风格: <code>{html.escape(ai_style, quote=False)}</code> | 通知: <code>{html.escape(notify, quote=False)}</code>",
             f"定时 Cron: <code>{html.escape(str(cron), quote=False)}</code>",
+        ])
+        if sub_type == "digest_pool":
+            lines.append(f"• 资讯池标识 (<code>pool_id</code>): <code>{html.escape(str(cfg.get('pool_id') or 'default'), quote=False)}</code>（统一聚合池内图文源并跨源去重）")
+            lines.append(f"• 单源入选上限 (<code>default_source_limit</code>): <code>{default_source_limit if default_source_limit else '不限'}</code>")
+        elif track == SubscriptionTrack.MULTIMEDIA:
+            lines.append("• 赛道说明: <code>多媒体订阅（独立推送与转写，不并入综合资讯池）</code>")
+        elif track == SubscriptionTrack.POOL_SOURCE:
+            lines.append(f"• 资讯池归属: <code>{'已并入 ' + pool_id + '（仅由池主任务统一推送）' if pool_id else '独立推送（未入池）'}</code>")
+
+        lines.extend([
             "",
             "<b>智能筛选、去重与富化：</b>",
             f"• 评分阈值 (<code>score_threshold</code>): <code>{threshold if threshold is not None else '未开启'}</code>",
@@ -2198,7 +2239,9 @@ class TelegramPolling:
         ]
 
         row4: List[dict] = []
-        if sub_type == "rss":
+        if sub_type == "digest_pool":
+            row4.append({"text": f"📊 单源上限 ({default_source_limit or '不限'})", "callback_data": f"cfgf:{sub_id}:sl"})
+        elif sub_type == "rss":
             row4.append({"text": f"📥 RSS条数 ({cfg.get('rss_limit') or settings.RSS_DEFAULT_LIMIT})", "callback_data": f"cfgf:{sub_id}:rl"})
             row4.append({"text": f"📰 全文抽取: {'开' if extract_full_text else '关'}", "callback_data": f"cfgt:{sub_id}:ft"})
         elif sub_type == "folo":
@@ -2210,6 +2253,8 @@ class TelegramPolling:
             lw_ft = bool(cfg.get("lingowhale_fetch_full_text", True))
             row4.append({"text": f"🧠 语鲸AI摘要: {'开' if lw_ai else '关'}", "callback_data": f"cfgt:{sub_id}:lwai"})
             row4.append({"text": f"📰 语鲸抓全文: {'开' if lw_ft else '关'}", "callback_data": f"cfgt:{sub_id}:lwft"})
+        if track == SubscriptionTrack.POOL_SOURCE:
+            row4.append({"text": f"🗂️ 资讯池: {'已入池' if pool_id else '独立'}", "callback_data": f"cfgt:{sub_id}:pool"})
         if row4:
             rows.append(row4)
 
@@ -2252,7 +2297,7 @@ class TelegramPolling:
         for sub in items[:25]:
             sid = sub.get("id", "")
             sname = str(sub.get("name", "未命名"))[:22]
-            stype = sub.get("type", "")
+            stype = self._format_track_label(sub)
             rows.append([{"text": f"⚙️ {sname} [{stype}]", "callback_data": f"cfgs:{sid}"}])
         rows.append([{"text": "❌ 取消", "callback_data": "cfgx:"}])
 
@@ -2321,6 +2366,25 @@ class TelegramPolling:
             await self._answer_callback(cq_id, "订阅不存在")
             return
         cfg = sub.get("config") or {}
+        if short_field == "pool":
+            if get_subscription_pool_id(sub):
+                updated, err = await self._apply_config_update(sub_id, config_deletes=["pool_id"])
+                banner = "✅ 已改为独立推送（移出综合资讯池）"
+                cb_msg = "已设为独立推送"
+            else:
+                updated, err = await self._apply_config_update(
+                    sub_id, config_updates={"pool_id": "default"}, config_deletes=["pool_role"]
+                )
+                banner = "✅ 已并入综合资讯池 (<code>default</code>)"
+                cb_msg = "已加入综合资讯池"
+            if err:
+                await self._answer_callback(cq_id, f"更新失败: {err[:40]}")
+                return
+            await self._answer_callback(cq_id, cb_msg)
+            text, markup = self._render_config_panel(updated, banner=banner)
+            await self._edit_with_keyboard(chat_id, message_id, text, markup)
+            return
+
         default_val = field in ("lingowhale_use_ai", "lingowhale_fetch_full_text", "folo_mark_passed_read")
         new_val = not bool(cfg.get(field, default_val))
         updated, err = await self._apply_config_update(sub_id, config_updates={field: new_val})
@@ -2460,6 +2524,11 @@ class TelegramPolling:
             "folo_limit": (
                 "📥 <b>修改 Folo 单轮抓取条数 (folo_limit)</b>\n\n"
                 "请回复 1~50 之间的整数，或回复 <code>默认</code> 恢复按视图自动限制："
+            ),
+            "default_source_limit": (
+                "📊 <b>修改综合资讯池单源入选上限 (default_source_limit)</b>\n\n"
+                "限制单个数据源在同一次汇总中最多入选几条（防单一高频源霸屏）。\n"
+                "请回复 1~30 之间的整数，或回复 <code>不限</code> 取消限制："
             ),
             "scoring_rubric": (
                 "📝 <b>自定义 Pass-1 评分标准 (scoring_rubric)</b>\n\n"
@@ -2848,7 +2917,7 @@ class TelegramPolling:
                 config_updates["score_threshold"] = num
                 banner = f"✅ 评分阈值已设为 <code>{num}</code>"
 
-        elif field in ("max_items", "rss_limit", "folo_limit"):
+        elif field in ("max_items", "rss_limit", "folo_limit", "default_source_limit"):
             if val_text.lower() in ("off", "none", "null", "默认", "不限", "清除"):
                 config_deletes.append(field)
                 banner = f"✅ <code>{field}</code> 已恢复默认"

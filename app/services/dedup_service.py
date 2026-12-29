@@ -121,6 +121,9 @@ def _dedup_key(item: Dict[str, Any]) -> Optional[str]:
     norm_url = normalize_url(_item_url(item))
     if norm_url:
         return f"url:{norm_url}"
+    lw_eid = str(item.get("lingowhale_entry_id") or "").strip()
+    if lw_eid:
+        return f"lw:{lw_eid}"
     daily_id = str(item.get("daily_id") or "").strip()
     if daily_id:
         return f"daily:{daily_id}"
@@ -132,7 +135,8 @@ def _dedup_key(item: Dict[str, Any]) -> Optional[str]:
 
 def _source_label(item: Dict[str, Any]) -> str:
     return str(
-        item.get("feed_title")
+        item.get("origin_sub_name")
+        or item.get("feed_title")
         or item.get("source_type")
         or item.get("source")
         or item.get("author")
@@ -192,7 +196,11 @@ def deduplicate_items_by_url(items: List[Dict[str, Any]]) -> List[Dict[str, Any]
                 sources.append(dup_src)
 
             # Fill missing non-empty metadata fields
-            for field in ("image", "hot", "author", "feed_title", "audio_url", "published_at", "content_html"):
+            for field in (
+                "image", "hot", "author", "feed_title", "audio_url",
+                "published_at", "content_html", "viewpoints",
+                "origin_sub_name", "origin_sub_id", "origin_source_type", "fallback_url",
+            ):
                 if not primary.get(field) and dup.get(field):
                     primary[field] = dup[field]
 
@@ -355,7 +363,7 @@ async def deduplicate_items_by_topic(
     items: List[Dict[str, Any]],
     ai_service: Any,
     *,
-    max_candidates: int = 30,
+    max_candidates: int = 40,
 ) -> List[Dict[str, Any]]:
     """Single-call AI semantic topic deduplication using Union-Find merging.
 
@@ -482,31 +490,58 @@ def apply_balanced_digest(
     max_items: Optional[int] = None,
     category_limits: Optional[Dict[str, int]] = None,
     default_category_limit: Optional[int] = None,
+    source_limits: Optional[Dict[str, int]] = None,
+    default_source_limit: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    """Enforce per-category quotas and global max_items cap (greedy over input order)."""
+    """Enforce per-category quotas, per-source quotas, and global max_items cap (greedy over input order)."""
     if not items:
         return []
-    if not category_limits and not default_category_limit:
+    if not category_limits and not default_category_limit and not source_limits and not default_source_limit:
         return items[:max_items] if (max_items and max_items > 0) else list(items)
 
     limits = {str(k).lower(): int(v) for k, v in (category_limits or {}).items() if int(v) > 0}
-    counts: Dict[str, int] = {}
+    src_limits = {str(k).lower(): int(v) for k, v in (source_limits or {}).items() if int(v) > 0}
+    cat_counts: Dict[str, int] = {}
+    src_counts: Dict[str, int] = {}
     selected: List[Dict[str, Any]] = []
 
     for it in items:
         if max_items and max_items > 0 and len(selected) >= max_items:
             break
-        raw_cat = (
-            it.get("category")
-            or (it.get("ai_tags")[0] if it.get("ai_tags") else None)
-            or it.get("source_type")
-            or "other"
-        )
-        cat = str(raw_cat).strip().lower() or "other"
-        cap = limits.get(cat, default_category_limit)
-        if cap is not None and cap > 0 and counts.get(cat, 0) >= cap:
-            continue
-        counts[cat] = counts.get(cat, 0) + 1
+
+        if limits or default_category_limit:
+            raw_cat = (
+                it.get("category")
+                or (it.get("ai_tags")[0] if it.get("ai_tags") else None)
+                or it.get("source_type")
+                or "other"
+            )
+            cat = str(raw_cat).strip().lower() or "other"
+            cap = limits.get(cat, default_category_limit)
+            if cap is not None and cap > 0 and cat_counts.get(cat, 0) >= cap:
+                continue
+        else:
+            cat = ""
+
+        if src_limits or default_source_limit:
+            raw_src = (
+                it.get("origin_sub_name")
+                or it.get("origin_source_type")
+                or it.get("feed_title")
+                or it.get("source_type")
+                or "other"
+            )
+            src = str(raw_src).strip().lower() or "other"
+            s_cap = src_limits.get(src, default_source_limit)
+            if s_cap is not None and s_cap > 0 and src_counts.get(src, 0) >= s_cap:
+                continue
+        else:
+            src = ""
+
+        if cat:
+            cat_counts[cat] = cat_counts.get(cat, 0) + 1
+        if src:
+            src_counts[src] = src_counts.get(src, 0) + 1
         selected.append(it)
 
     return selected

@@ -288,6 +288,10 @@ class NotificationService:
             raw_total = sub_data.get("raw_total")
             passed_items = sub_data.get("passed_items") or []
             sub_config = data.get("config") or {}
+            has_folo_entries = is_folo or bool(sub_data.get("all_folo_entries")) or any(
+                it.get("origin_source_type") == "folo" and it.get("entry_id")
+                for it in items
+            )
             telegraph_url = await self._create_telegraph_page(
                 items,
                 source,
@@ -300,8 +304,8 @@ class NotificationService:
 
             result1 = await self._send_summary_text(
                 chat_id, bot_token, sub_id, source, total, ai_summary, telegraph_url,
-                telegram_style, is_folo=is_folo, is_audio=is_audio, raw_total=raw_total,
-                passed_count=len(passed_items),
+                telegram_style, is_folo=has_folo_entries and not is_audio, is_audio=is_audio,
+                raw_total=raw_total, passed_count=len(passed_items),
             )
 
             ok = result1.get("success") or False
@@ -317,17 +321,22 @@ class NotificationService:
                     "telegraph_url": telegraph_url,
                 }, ttl_until_midnight())
 
-            # Folo: 存储条目ID用于撤销已读 + 自动标记为已读（含被 Pass 的低分条目，避免下轮重复拉取评分）
-            if ok and is_folo and sub_id and msg_ids:
+            # Folo / 综合资讯池内含 Folo 条目: 存储条目ID用于撤销已读 + 自动标记为已读（含被 Pass 的低分条目）
+            if ok and has_folo_entries and not is_audio and sub_id and msg_ids:
                 entry_ids = []
                 titles = []
                 seen_eids = set()
+                tok_map: Dict[str, list] = {}
                 for item in items:
+                    if not is_folo and item.get("origin_source_type") != "folo":
+                        continue
                     eid = item.get("entry_id")
                     if eid and eid not in seen_eids:
                         seen_eids.add(eid)
                         entry_ids.append(eid)
                         titles.append(item.get("title", ""))
+                        tok = item.get("folo_token") or sub_config.get("folo_token") or ""
+                        tok_map.setdefault(tok, []).append(eid)
 
                 mark_passed = bool(sub_config.get("folo_mark_passed_read", True))
                 if mark_passed:
@@ -339,6 +348,8 @@ class NotificationService:
                             entry_ids.append(eid)
                             t = pe.get("title", "")
                             titles.append(f"[未入选] {t}" if t else "[未入选]")
+                            tok = pe.get("folo_token") or sub_config.get("folo_token") or ""
+                            tok_map.setdefault(tok, []).append(eid)
 
                 if entry_ids:
                     push_key = f"folo:push:{sub_id}:{msg_ids[0]}"
@@ -347,8 +358,8 @@ class NotificationService:
                         "titles": titles,
                         "view_category": sub_data.get("folo_view_category"),
                     }, ttl_until_midnight())
-                    folo_token = sub_config.get("folo_token") or None
-                    asyncio.ensure_future(mark_folo_read(entry_ids, token=folo_token))
+                    for tok, eids in tok_map.items():
+                        asyncio.ensure_future(mark_folo_read(eids, token=tok or None))
 
             if ok and is_folo and sub_id and msg_ids:
                 folo_next_cursor = sub_data.get("folo_next_cursor")
@@ -536,20 +547,29 @@ class NotificationService:
             title = item.get("title", "")
             hot = item.get("hot", "")
             url = item.get("url") or item.get("link", "")
+            fallback_url = item.get("fallback_url", "")
             summary = item.get("summary", "")
             image = item.get("image", "")
             author = item.get("author", "")
             feed_title = item.get("feed_title", "")
+            origin_sub_name = item.get("origin_sub_name", "")
+            merged_sources = item.get("merged_sources") or []
             nodes.append({
                 "tag": "h3",
                 "children": [f"{start_index + i + 1}. {title}"],
             })
-            if is_folo:
-                if author or feed_title:
-                    source_parts = [p for p in (author, feed_title) if p]
+            if merged_sources:
+                src_text = "、".join(str(s) for s in merged_sources[:5]) + "（已跨源去重合并）"
+                nodes.append({
+                    "tag": "p",
+                    "children": [{"tag": "b", "children": ["来源: "]}, src_text],
+                })
+            elif is_folo or origin_sub_name:
+                source_parts = [p for p in (origin_sub_name, author, feed_title if feed_title != origin_sub_name else "") if p]
+                if source_parts:
                     nodes.append({
                         "tag": "p",
-                        "children": [{"tag": "b", "children": ["\u6765\u6e90: "]}, " \u2014 ".join(source_parts)],
+                        "children": [{"tag": "b", "children": ["来源: "]}, " — ".join(source_parts)],
                     })
             elif hot:
                 nodes.append({
@@ -593,8 +613,15 @@ class NotificationService:
                                 "children": [{"tag": "i", "children": [f"↳ 历史参考：{ref_labels}"]}],
                             })
             else:
+                viewpoints = item.get("viewpoints") or []
                 ai_item_summary = str(item.get("ai_item_summary") or "").strip()
-                if ai_item_summary and ai_item_summary != str(summary or "").strip():
+                if viewpoints:
+                    vp_text = "；".join(str(v) for v in viewpoints[:4])
+                    nodes.append({
+                        "tag": "blockquote",
+                        "children": [{"tag": "b", "children": ["核心要点："]}, vp_text],
+                    })
+                elif ai_item_summary and ai_item_summary != str(summary or "").strip():
                     nodes.append({
                         "tag": "blockquote",
                         "children": [{"tag": "b", "children": ["要点："]}, ai_item_summary],
@@ -605,7 +632,7 @@ class NotificationService:
                 item_images = [image] if image else []
             content_html = item.get("content_html") or ""
             article_nodes = []
-            if is_folo and content_html:
+            if content_html:
                 article_nodes = html_to_telegraph_nodes(content_html, text_limit=summary_cap)
             if article_nodes:
                 if not nodes_have_img(article_nodes):
@@ -613,14 +640,19 @@ class NotificationService:
                 nodes.extend(article_nodes)
             else:
                 nodes.extend(self._image_nodes(item_images))
-                if summary:
-                    text = summary if summary_cap is None else summary[:summary_cap]
+                body_text = item.get("content") or summary
+                if body_text:
+                    text = body_text if summary_cap is None else body_text[:summary_cap]
                     nodes.append({"tag": "p", "children": [text]})
-            if url:
-                nodes.append({
-                    "tag": "p",
-                    "children": [{"tag": "a", "attrs": {"href": url}, "children": ["\u67e5\u770b\u8be6\u60c5"]}],
-                })
+            if url or fallback_url:
+                links: list = []
+                if url:
+                    links.append({"tag": "a", "attrs": {"href": url}, "children": ["查看详情"]})
+                if fallback_url:
+                    if links:
+                        links.append(" ｜ ")
+                    links.append({"tag": "a", "attrs": {"href": fallback_url}, "children": ["语鲸原页"]})
+                nodes.append({"tag": "p", "children": links})
             nodes.append({"tag": "hr"})
         return nodes
 

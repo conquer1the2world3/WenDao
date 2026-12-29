@@ -201,6 +201,8 @@ class ProfileRegistry:
             logger.warning(f"订阅指定的 profile '{explicit}' 不存在，将使用类型默认映射")
 
         st = (sub_type or "").lower()
+        if st == "digest_pool":
+            return self._profiles.get("folo-article") or self._profiles.get("rss-tech")
         if st == "lingowhale" or (st == "news" and cfg.get("source") == "lingowhale_daily"):
             return self._profiles.get("lingowhale")
         if st == "news":

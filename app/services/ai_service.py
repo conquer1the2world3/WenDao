@@ -788,13 +788,19 @@ class AIService:
             else:
                 for i, item in enumerate(items):
                     title = item.get("title", "")
-                    summary = item.get("summary", "")
+                    summary = item.get("ai_item_summary") or item.get("summary", "")
                     hot = item.get("hot", "")
+                    merged_sources = item.get("merged_sources") or []
+                    origin_src = item.get("origin_sub_name") or item.get("feed_title") or ""
                     items_text += f"{i+1}. {title}"
-                    if hot:
+                    if merged_sources:
+                        items_text += f" [多源: {', '.join(str(s) for s in merged_sources[:3])}]"
+                    elif origin_src and source_type == "digest_pool":
+                        items_text += f" [{origin_src}]"
+                    elif hot:
                         items_text += f" [{hot}]"
                     if summary:
-                        items_text += f"\n   {summary[:120]}"
+                        items_text += f"\n   {summary[:160]}"
                     items_text += "\n"
 
             if language == "en":

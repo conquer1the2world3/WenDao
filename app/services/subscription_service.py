@@ -5,7 +5,13 @@ from typing import Dict, Any
 
 from app.core.redis_client import redis_client
 from app.core.config import settings
-from app.models.subscription import Subscription, SubscriptionStatus
+from app.models.subscription import (
+    Subscription,
+    SubscriptionStatus,
+    SubscriptionTrack,
+    classify_subscription_track,
+    get_subscription_pool_id,
+)
 from app.services.content_fetcher import (
     ContentFetcher,
     enrich_lingowhale_items_fulltext,
@@ -13,6 +19,7 @@ from app.services.content_fetcher import (
     fetch_lingowhale_daily_all,
     fetch_lingowhale_daily_detail,
     fetch_rss_feed,
+    flatten_lingowhale_dailies_to_items,
     normalize_folo_view,
     render_lingowhale_categorized_text,
     resolve_rss_feed_url,
@@ -112,6 +119,8 @@ class SubscriptionService:
                 subscription_data["type"] = "news"
                 subscription_data.setdefault("config", {}).setdefault("source", "lingowhale_daily")
                 result = await self._process_news_subscription(subscription_data)
+            elif subscription_type == "digest_pool":
+                result = await self._process_digest_pool(subscription_data)
             else:
                 result = await self._process_custom_subscription(subscription_data)
             
@@ -530,6 +539,287 @@ class SubscriptionService:
             "success": True,
             "needs_notification": True,
             "data": result_data,
+        }
+
+    async def collect_source_items_for_pool(self, member_sub: Dict[str, Any]) -> Dict[str, Any]:
+        """从单个图文资讯订阅中采集并标准化条目（不单独触发评分/通知），供综合资讯池聚合去重。"""
+        sub_id = str(member_sub.get("id") or "")
+        sub_name = str(member_sub.get("name") or "未命名数据源")
+        raw_type = str(member_sub.get("type") or "").strip().lower()
+        cfg = member_sub.get("config") or {}
+
+        track = classify_subscription_track(raw_type, cfg)
+        if track != SubscriptionTrack.POOL_SOURCE:
+            return {
+                "success": True,
+                "items": [],
+                "folo_entries": [],
+                "skipped": f"非图文资讯池赛道 ({track.value})",
+            }
+
+        items: list = []
+        folo_entries: list = []
+        canonical_type = raw_type
+
+        if raw_type == "lingowhale" or (raw_type == "news" and cfg.get("source") == "lingowhale_daily"):
+            canonical_type = "lingowhale"
+            user_id = cfg.get("lingowhale_user_id") or None
+            requested_limit = int(cfg.get("lingowhale_limit") or 1)
+            include_detail = bool(cfg.get("include_detail", True))
+            max_pages = int(cfg.get("lingowhale_max_pages") or (1 if requested_limit > 0 else 10))
+            detail_max = int(cfg.get("lingowhale_detail_max") or max(requested_limit, 1))
+            page_size = int(cfg.get("lingowhale_page_size") or 20)
+            all_res = await fetch_lingowhale_daily_all(
+                user_id=user_id,
+                page_size=page_size,
+                max_pages=max_pages,
+                include_detail=include_detail,
+                detail_max_pages=detail_max,
+            )
+            if not all_res.get("success"):
+                return {"success": False, "items": [], "folo_entries": [], "error": all_res.get("error") or "语鲸抓取失败"}
+            dailies = all_res.get("items") or []
+            if requested_limit > 0:
+                dailies = dailies[:requested_limit]
+            if bool(cfg.get("lingowhale_fetch_full_text", True)) and include_detail and dailies:
+                max_full = int(cfg.get("lingowhale_fulltext_max") or 40)
+                await enrich_lingowhale_items_fulltext(dailies, max_entries=max_full)
+            items = flatten_lingowhale_dailies_to_items(dailies, source_name=sub_name)
+
+        elif raw_type == "news":
+            canonical_type = "zhihu"
+            cap = int(cfg.get("pool_fetch_limit") or cfg.get("max_items") or 20)
+            res = await self.content_fetcher.fetch_zhihu_hotlist(limit=cap)
+            if not res.get("success"):
+                return {"success": False, "items": [], "folo_entries": [], "error": res.get("error") or "知乎热榜抓取失败"}
+            items = list(res.get("items") or [])[:cap]
+
+        elif raw_type == "rss":
+            feed_url = resolve_rss_feed_url(cfg)
+            if not feed_url:
+                return {"success": False, "items": [], "folo_entries": [], "error": "RSS 缺少 feed_url/rsshub_route"}
+            try:
+                limit = int(cfg.get("rss_limit") or settings.RSS_DEFAULT_LIMIT)
+            except (ValueError, TypeError):
+                limit = settings.RSS_DEFAULT_LIMIT
+            limit = max(1, min(limit, 50))
+            res = await fetch_rss_feed(feed_url, limit=limit)
+            if not res.get("success"):
+                return {"success": False, "items": [], "folo_entries": [], "error": res.get("error") or "RSS 抓取失败"}
+            items = list(res.get("items") or [])
+            if items and cfg.get("extract_full_text"):
+                from app.services.extractors import extract_article_text
+                sem = asyncio.Semaphore(3)
+
+                async def _ext(it: Dict[str, Any]) -> None:
+                    u = it.get("url") or it.get("link") or ""
+                    if not u:
+                        return
+                    async with sem:
+                        txt = await extract_article_text(u)
+                    if txt and len(txt) > len(str(it.get("summary") or "")):
+                        it["content"] = txt
+                        if len(str(it.get("summary") or "")) < 100:
+                            it["summary"] = txt[:800]
+
+                await asyncio.gather(*[_ext(it) for it in items])
+
+        elif raw_type == "folo":
+            token = cfg.get("folo_token") or None
+            folo_view = normalize_folo_view(cfg.get("folo_view"))
+            view_cat = self.FOLO_VIEW_CATEGORY.get(folo_view, "default")
+            folo_limit = cfg.get("folo_limit")
+            try:
+                limit = int(folo_limit) if folo_limit is not None else (5 if view_cat == "article" else 30)
+            except (ValueError, TypeError):
+                limit = 5 if view_cat == "article" else 30
+            res = await self.content_fetcher.fetch_folo_timeline(
+                token=token, limit=limit, view=folo_view, unread_only=True, required_unread=limit,
+            )
+            if not res.get("success"):
+                return {"success": False, "items": [], "folo_entries": [], "error": res.get("error") or "Folo 抓取失败"}
+            items = list(res.get("items") or [])
+            for it in items:
+                eid = it.get("entry_id")
+                if eid:
+                    folo_entries.append({
+                        "entry_id": eid,
+                        "title": it.get("title", ""),
+                        "folo_token": token or "",
+                    })
+                if token and not it.get("folo_token"):
+                    it["folo_token"] = token
+
+        for it in items:
+            it["origin_sub_id"] = sub_id
+            it["origin_sub_name"] = sub_name
+            it["origin_source_type"] = canonical_type
+            if not it.get("feed_title"):
+                it["feed_title"] = sub_name
+            if not it.get("source_type"):
+                it["source_type"] = canonical_type
+
+        return {"success": True, "items": items, "folo_entries": folo_entries, "error": None}
+
+    @staticmethod
+    def _pool_item_seen_id(item: Dict[str, Any]) -> str:
+        url = normalize_url(str(item.get("url") or item.get("link") or ""))
+        if url:
+            return f"url:{url}"
+        lw_eid = str(item.get("lingowhale_entry_id") or "").strip()
+        if lw_eid:
+            return f"lw:{lw_eid}"
+        eid = str(item.get("entry_id") or "").strip()
+        if eid:
+            return f"eid:{eid}"
+        title = str(item.get("title") or "").strip().lower()
+        return f"title:{title}" if title else ""
+
+    async def _process_digest_pool(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """聚合多个图文资讯订阅，执行跨源 URL 去重 + 池级持久去重后交由调度器统一评分与推送。"""
+        pool_sub_id = str(data.get("id") or "")
+        config = data.get("config") or {}
+        pool_id = str(config.get("pool_id") or "default").strip() or "default"
+        explicit_ids = [str(s).strip() for s in (config.get("source_ids") or []) if str(s).strip()]
+        include_all = bool(config.get("include_all_text_sources", False))
+
+        members: list = []
+        if explicit_ids:
+            for mid in explicit_ids:
+                if mid == pool_sub_id:
+                    continue
+                sub_raw = await redis_client.get_subscription_data(mid)
+                if not sub_raw:
+                    continue
+                if sub_raw.get("status") in ("paused", "cancelled"):
+                    continue
+                if classify_subscription_track(sub_raw.get("type"), sub_raw.get("config")) == SubscriptionTrack.POOL_SOURCE:
+                    members.append(sub_raw)
+        else:
+            all_ids = await redis_client.get_all_subscription_ids()
+            for mid in all_ids:
+                if mid == pool_sub_id:
+                    continue
+                sub_raw = await redis_client.get_subscription_data(mid)
+                if not sub_raw:
+                    continue
+                if sub_raw.get("status") in ("paused", "cancelled"):
+                    continue
+                if classify_subscription_track(sub_raw.get("type"), sub_raw.get("config")) != SubscriptionTrack.POOL_SOURCE:
+                    continue
+                m_pool = get_subscription_pool_id(sub_raw)
+                if m_pool == pool_id or (include_all and (sub_raw.get("config") or {}).get("pool_role") != "standalone"):
+                    members.append(sub_raw)
+
+        source_name = data.get("name") or "每日综合资讯池"
+        if not members:
+            return {
+                "success": True,
+                "needs_notification": False,
+                "data": {
+                    "source": source_name,
+                    "source_type": "digest_pool",
+                    "pool_id": pool_id,
+                    "total": 0,
+                    "items": [],
+                    "summary": "资讯池暂无启用中的图文数据源",
+                },
+            }
+
+        sem = asyncio.Semaphore(3)
+
+        async def _collect_one(m: Dict[str, Any]):
+            async with sem:
+                return m, await self.collect_source_items_for_pool(m)
+
+        results = await asyncio.gather(*[_collect_one(m) for m in members], return_exceptions=True)
+
+        raw_items: list = []
+        all_folo_entries: list = []
+        source_stats: Dict[str, int] = {}
+        source_errors: list = []
+
+        for res in results:
+            if isinstance(res, Exception):
+                source_errors.append(str(res))
+                continue
+            member_sub, collected = res
+            m_name = str(member_sub.get("name") or member_sub.get("id"))
+            if not collected.get("success"):
+                err = collected.get("error") or "未知错误"
+                logger.warning(f"资讯池采集子源 {m_name} 失败: {err}")
+                source_errors.append(f"{m_name}: {err}")
+                continue
+            c_items = collected.get("items") or []
+            source_stats[m_name] = len(c_items)
+            raw_items.extend(c_items)
+            all_folo_entries.extend(collected.get("folo_entries") or [])
+
+        if not raw_items and source_errors:
+            return {
+                "success": False,
+                "needs_notification": False,
+                "error": f"资讯池全部数据源采集失败: {'; '.join(source_errors[:3])}",
+            }
+
+        url_deduped = deduplicate_items_by_url(raw_items)
+        url_merged_count = len(raw_items) - len(url_deduped)
+        items = url_deduped
+
+        if config.get("dedup_seen", True) and pool_sub_id and items:
+            items = await filter_unseen_items(
+                pool_sub_id,
+                items,
+                key_suffix="pool_seen",
+                id_extractor=self._pool_item_seen_id,
+                ttl_seconds=30 * 24 * 3600,
+                max_seen=1000,
+            )
+
+        logger.info(
+            f"资讯池 [{source_name}] 采集完成: {len(members)} 个数据源 -> "
+            f"原始 {len(raw_items)} 条 -> 跨源URL去重 -{url_merged_count} -> "
+            f"池级未读过滤后 {len(items)} 条"
+        )
+
+        if not items:
+            return {
+                "success": True,
+                "needs_notification": False,
+                "data": {
+                    "source": source_name,
+                    "source_type": "digest_pool",
+                    "pool_id": pool_id,
+                    "total": 0,
+                    "items": [],
+                    "all_folo_entries": all_folo_entries,
+                    "source_stats": source_stats,
+                    "source_errors": source_errors,
+                    "summary": "暂无新资讯",
+                },
+            }
+
+        display_list = []
+        for i, it in enumerate(items[:30]):
+            title = str(it.get("title") or "").strip()[:80]
+            src_lbl = str(it.get("origin_sub_name") or it.get("feed_title") or "").strip()
+            display_list.append(f"{i+1}. [{src_lbl}] {title}" if src_lbl else f"{i+1}. {title}")
+
+        return {
+            "success": True,
+            "needs_notification": True,
+            "data": {
+                "source": source_name,
+                "source_type": "digest_pool",
+                "pool_id": pool_id,
+                "total": len(items),
+                "items": items,
+                "all_folo_entries": all_folo_entries,
+                "source_stats": source_stats,
+                "source_errors": source_errors,
+                "url_merged_count": url_merged_count,
+                "summary": "\n".join(display_list),
+            },
         }
 
     async def _process_weather_subscription(self, data: Dict[str, Any]) -> Dict[str, Any]:
