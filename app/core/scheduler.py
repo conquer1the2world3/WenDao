@@ -32,6 +32,7 @@ class Scheduler:
         self.notification_service = NotificationService()
         self.ai_service = AIService()
         self.is_running = False
+        self._last_lingowhale_warning_at: float = 0.0
         
     def start(self):
         """启动调度器"""
@@ -75,12 +76,12 @@ class Scheduler:
             replace_existing=True
         )
 
-        # 添加语鲸 token 过期检查任务（每天检查一次）
+        # 添加语鲸 token 检查与自动续期任务（每 6 小时检查一次，临期自动刷新）
         self.scheduler.add_job(
             self.check_lingowhale_token,
-            IntervalTrigger(hours=24),
+            IntervalTrigger(hours=6),
             id="check_lingowhale_token",
-            name="检查语鲸Token过期",
+            name="检查并自动续期语鲸Token",
             replace_existing=True
         )
 
@@ -98,7 +99,8 @@ class Scheduler:
         self.is_running = True
         logger.info("任务调度器已启动")
         
-        # 立即执行一次订阅检查
+        # 立即执行一次订阅检查与语鲸 token 检查（启动即自动续期已过期但可刷新的 token）
+        asyncio.create_task(self.check_lingowhale_token())
         asyncio.create_task(self.check_subscriptions())
         
     def shutdown(self):
@@ -693,16 +695,28 @@ class Scheduler:
             logger.error(f"检查定时触发时发生错误: {e}")
 
     async def check_lingowhale_token(self):
-        """检查语鲸 token 过期状态，必要时发送警告"""
+        """检查语鲸 token 过期状态：临期/过期且 auth-token 有效时自动续期，无法自动恢复时再发送警告"""
         try:
-            from app.services.content_fetcher import check_lingowhale_token_expiration
-            
+            import time
+            from app.services.content_fetcher import (
+                check_lingowhale_token_expiration,
+                ensure_lingowhale_tokens_valid,
+            )
+
+            refresh_res = await ensure_lingowhale_tokens_valid(persist=True)
             result = check_lingowhale_token_expiration()
-            
+
             if result["needs_warning"]:
-                logger.warning(f"语鲸 token 过期警告: {result['warning_message']}")
-                await self.notification_service.send_token_expiration_warning(result["warning_message"])
+                msg = result["warning_message"]
+                if not refresh_res.get("success") and refresh_res.get("error"):
+                    msg += f"\n\n自动续期尝试失败：{refresh_res['error']}"
+                logger.warning(f"语鲸 token 过期警告: {msg}")
+                now = time.time()
+                if now - self._last_lingowhale_warning_at >= 23 * 3600:
+                    await self.notification_service.send_token_expiration_warning(msg)
+                    self._last_lingowhale_warning_at = now
             else:
+                self._last_lingowhale_warning_at = 0.0
                 at = result["access_token"]
                 auth = result["auth_token"]
                 days_info = []
@@ -711,7 +725,8 @@ class Scheduler:
                 if auth["configured"] and auth["days_remaining"] is not None:
                     days_info.append(f"auth-token: {auth['days_remaining']}天")
                 if days_info:
-                    logger.info(f"语鲸 token 状态正常: {', '.join(days_info)}")
+                    refreshed_note = " (已自动续期)" if not refresh_res.get("skipped") and refresh_res.get("success") else ""
+                    logger.info(f"语鲸 token 状态正常{refreshed_note}: {', '.join(days_info)}")
         except Exception as e:
             logger.error(f"检查语鲸 token 过期时发生错误: {e}")
 

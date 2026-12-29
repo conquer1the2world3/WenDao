@@ -99,8 +99,20 @@ def main() -> int:
     parser.add_argument("--b-id", dest="b_id", help="浏览器 ID")
     parser.add_argument("--user-id", dest="user_id", help="user_id (留空自动解析)")
     parser.add_argument("--persist", action="store_true", help="写入 .env (重启后仍生效)")
+    parser.add_argument("--refresh", action="store_true", help="使用当前 auth-token 调用官方接口自动续期")
     parser.add_argument("--reset", action="store_true", help="清空所有 LINGOWHALE_* 配置")
     args = parser.parse_args()
+
+    if args.refresh:
+        from app.services.content_fetcher import refresh_lingowhale_tokens
+        res = asyncio.run(refresh_lingowhale_tokens(persist=args.persist, force=True))
+        if not res.get("success"):
+            print(f"✗ 自动续期失败: {res.get('error')}")
+            return 2
+        print("✓ 语鲸凭证自动续期成功" + (" 并写入 .env" if res.get("persisted") else ""))
+        for k, v in (res.get("updated") or {}).items():
+            print(f"  {k} = {v}")
+        return 0
 
     if any([args.token, args.auth_token, args.b_id, args.user_id]) or args.reset:
         if args.reset:

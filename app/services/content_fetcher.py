@@ -2,8 +2,12 @@ import asyncio
 import logging
 import json
 import re
+import time
+import uuid
 import html as html_lib
+from datetime import datetime
 from typing import Dict, Any, Optional
+from weakref import WeakKeyDictionary
 
 from app.core.config import settings
 
@@ -744,7 +748,209 @@ def _persist_credentials_to_env(updated_keys: Dict[str, str]) -> None:
 
 
 class LingowhaleAPIError(Exception):
-    pass
+    def __init__(self, message: str, code: Optional[int] = None):
+        super().__init__(message)
+        self.code = code
+
+
+LINGOWHALE_RETRYABLE_AUTH_CODES = {988, 10010}
+LINGOWHALE_FATAL_AUTH_CODES = {986, 987, 995}
+_lingowhale_refresh_locks: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = WeakKeyDictionary()
+
+
+def _get_lingowhale_refresh_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _lingowhale_refresh_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _lingowhale_refresh_locks[loop] = lock
+    return lock
+
+
+def _can_auto_refresh_lingowhale() -> bool:
+    """检查是否具备自动续期语鲸 token 的条件（已启用且存在未过期的 auth-token JWT）。"""
+    if not settings.LINGOWHALE_AUTO_REFRESH:
+        return False
+    auth_token = (settings.LINGOWHALE_AUTH_TOKEN or "").strip()
+    if not auth_token:
+        return False
+    claims = _decode_lingowhale_jwt(auth_token)
+    if not claims or "exp" not in claims:
+        return False
+    try:
+        return int(claims["exp"]) > int(time.time())
+    except (TypeError, ValueError):
+        return False
+
+
+def _should_proactively_refresh_lingowhale() -> bool:
+    """判断当前是否应主动续期（access-token 或 auth-token 临期/已过期，或缺失 access-token）。"""
+    if not _can_auto_refresh_lingowhale():
+        return False
+    now = int(time.time())
+    threshold = max(0, int(settings.LINGOWHALE_REFRESH_THRESHOLD_DAYS)) * 86400
+
+    auth_claims = _decode_lingowhale_jwt(settings.LINGOWHALE_AUTH_TOKEN)
+    if int(auth_claims["exp"]) - now <= threshold:
+        return True
+
+    token = (settings.LINGOWHALE_TOKEN or "").strip()
+    if not token:
+        return True
+    tok_claims = _decode_lingowhale_jwt(token)
+    # 非标准 JWT / 测试假 token 不触发主动网络续期，避免干扰单元测试
+    if not tok_claims or "exp" not in tok_claims:
+        return False
+    try:
+        return int(tok_claims["exp"]) - now <= threshold
+    except (TypeError, ValueError):
+        return False
+
+
+def _build_lingowhale_passport_headers() -> dict:
+    """构造语鲸 Passport 续期接口请求头（对齐 frontend 92357/65133）"""
+    token = settings.LINGOWHALE_TOKEN or ""
+    auth_token = settings.LINGOWHALE_AUTH_TOKEN or ""
+    claims = _decode_lingowhale_jwt(token) or _decode_lingowhale_jwt(auth_token)
+    u_id = claims.get("Pid", "")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/143.0.0.0 Safari/537.36"
+        ),
+        "Auth-Token": auth_token,
+        "Access-Token": token or auth_token,
+        "Trace-Id": settings.LINGOWHALE_TRACE_ID or uuid.uuid4().hex[:21],
+        "Origin": "https://lingowhale.com",
+        "Referer": "https://lingowhale.com/",
+    }
+    if u_id:
+        headers["U-Id"] = u_id
+    if settings.LINGOWHALE_B_ID:
+        headers["B-Id"] = settings.LINGOWHALE_B_ID
+    if settings.LINGOWHALE_GUEST_ID:
+        headers["Guest-Id"] = settings.LINGOWHALE_GUEST_ID
+    return headers
+
+
+async def refresh_lingowhale_tokens(persist: bool = True, force: bool = False) -> Dict[str, Any]:
+    """调用语鲸 Passport 官方续期接口刷新 access-token / auth-token / b-id。
+
+    并发安全（带双检锁）；成功后立即更新内存 settings，并尽最大努力原子写入 .env。
+    """
+    auth_token = (settings.LINGOWHALE_AUTH_TOKEN or "").strip()
+    if not auth_token:
+        return {"success": False, "error": "LINGOWHALE_AUTH_TOKEN 未配置，无法自动续期", "expired": True}
+
+    auth_claims = _decode_lingowhale_jwt(auth_token)
+    if not auth_claims or "exp" not in auth_claims:
+        return {"success": False, "error": "LINGOWHALE_AUTH_TOKEN 不是有效 JWT，无法自动续期", "expired": True}
+    if int(auth_claims["exp"]) <= int(time.time()):
+        return {"success": False, "error": "LINGOWHALE_AUTH_TOKEN 已过期，需重新登录获取", "expired": True}
+
+    token_before = settings.LINGOWHALE_TOKEN
+    auth_before = settings.LINGOWHALE_AUTH_TOKEN
+
+    async with _get_lingowhale_refresh_lock():
+        # 双检：若等待锁期间已有其他协程完成刷新，直接复用新凭证，避免重复旋转 b-id
+        if settings.LINGOWHALE_TOKEN != token_before or settings.LINGOWHALE_AUTH_TOKEN != auth_before:
+            return {
+                "success": True,
+                "skipped": True,
+                "reason": "already_refreshed",
+                "expiration": check_lingowhale_token_expiration(),
+            }
+        if not force and not _should_proactively_refresh_lingowhale():
+            return {
+                "success": True,
+                "skipped": True,
+                "reason": "token_still_fresh",
+                "expiration": check_lingowhale_token_expiration(),
+            }
+
+        url = f"{settings.LINGOWHALE_PASSPORT_URL.rstrip('/')}/api/user/refresh_token"
+        headers = _build_lingowhale_passport_headers()
+        try:
+            async with _create_session() as session:
+                async with session.post(
+                    url,
+                    json={},
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                    proxy=settings.PROXY_URL,
+                ) as resp:
+                    text = await resp.text()
+                    if resp.status != 200:
+                        logger.error(f"语鲸 token 续期 HTTP 异常: {resp.status}, {text[:200]}")
+                        return {"success": False, "error": f"续期 HTTP {resp.status}"}
+                    try:
+                        raw = json.loads(text)
+                    except json.JSONDecodeError as e:
+                        logger.error(f"语鲸 token 续期响应解析失败: {e}, {text[:200]}")
+                        return {"success": False, "error": f"续期 JSON 解析失败: {e}"}
+        except Exception as e:
+            logger.error(f"调用语鲸 token 续期接口失败: {e}")
+            return {"success": False, "error": f"续期请求失败: {e}"}
+
+        code = raw.get("code") if isinstance(raw, dict) else None
+        msg = (raw.get("msg") if isinstance(raw, dict) else "") or ""
+        if code != 0:
+            expired = code in LINGOWHALE_FATAL_AUTH_CODES
+            logger.error(f"语鲸 token 续期业务错误: code={code}, msg={msg}")
+            return {
+                "success": False,
+                "error": f"语鲸续期失败: {msg or f'code={code}'} (code={code})",
+                "code": code,
+                "expired": expired,
+            }
+
+        data = raw.get("data") or {}
+        new_access = (data.get("access_token") or "").strip() if isinstance(data, dict) else ""
+        if not new_access:
+            return {"success": False, "error": "语鲸续期响应缺少 access_token"}
+        new_auth = (data.get("auth_token") or "").strip() or None
+        new_b_id = (data.get("b_id") or "").strip() or None
+
+        save_res = set_lingowhale_credentials(
+            token=new_access,
+            auth_token=new_auth,
+            b_id=new_b_id,
+            persist=persist,
+        )
+        persisted = bool(persist and save_res.get("success"))
+        if persist and not save_res.get("success"):
+            # set_lingowhale_credentials 已更新内存 settings，仅写入 .env 失败时降级继续可用
+            logger.warning(f"语鲸 token 已在内存更新但写入 .env 失败: {save_res.get('error')}")
+
+        exp_info = check_lingowhale_token_expiration()
+        at_exp = (exp_info.get("access_token") or {}).get("expires_at")
+        au_exp = (exp_info.get("auth_token") or {}).get("expires_at")
+        logger.info(
+            f"语鲸 token 自动续期成功 (persisted={persisted}): "
+            f"access-token -> {at_exp}, auth-token -> {au_exp}"
+        )
+        return {
+            "success": True,
+            "skipped": False,
+            "persisted": persisted,
+            "updated": save_res.get("updated", {}),
+            "expiration": exp_info,
+        }
+
+
+async def ensure_lingowhale_tokens_valid(persist: bool = True) -> Dict[str, Any]:
+    """确保语鲸凭证处于有效/非临期状态（临期或已过期且可续期时自动刷新）。"""
+    if _should_proactively_refresh_lingowhale():
+        return await refresh_lingowhale_tokens(persist=persist, force=False)
+    return {
+        "success": True,
+        "skipped": True,
+        "reason": "no_refresh_needed_or_unavailable",
+        "expiration": check_lingowhale_token_expiration(),
+    }
 
 
 def _check_lingowhale_response(payload: dict) -> dict:
@@ -753,17 +959,81 @@ def _check_lingowhale_response(payload: dict) -> dict:
     code = payload.get("code")
     if code != 0:
         msg = payload.get("msg") or f"code={code}"
-        raise LingowhaleAPIError(f"语鲸 API 错误: {msg} (code={code})")
+        raise LingowhaleAPIError(f"语鲸 API 错误: {msg} (code={code})", code=code if isinstance(code, int) else None)
     data = payload.get("data")
     if data is None:
         raise LingowhaleAPIError("语鲸响应缺少 data 字段")
     return data
 
 
+async def _lingowhale_api_post(
+    path: str,
+    *,
+    json_body: Optional[Dict[str, Any]] = None,
+    params: Optional[Dict[str, Any]] = None,
+    timeout_sec: int = 20,
+) -> Dict[str, Any]:
+    """统一的语鲸 API POST 调用：支持请求前主动续期，以及遇 10010/988/401 时自动续期并重试一次。"""
+    if _should_proactively_refresh_lingowhale():
+        await refresh_lingowhale_tokens(persist=True, force=False)
+
+    url = f"{settings.LINGOWHALE_API_URL.rstrip('/')}/{path.lstrip('/')}"
+    for attempt in range(2):
+        headers = _build_lingowhale_auth_headers()
+        if not headers:
+            return {"success": False, "error": "语鲸 token 未配置 (LINGOWHALE_TOKEN)", "data": None}
+        req_kwargs: Dict[str, Any] = {
+            "headers": headers,
+            "timeout": aiohttp.ClientTimeout(total=timeout_sec),
+            "proxy": settings.PROXY_URL,
+        }
+        if json_body is not None:
+            req_kwargs["json"] = json_body
+        if params is not None:
+            req_kwargs["params"] = params
+
+        async with _create_session() as session:
+            async with session.post(url, **req_kwargs) as resp:
+                text = await resp.text()
+                if resp.status == 401 and attempt == 0 and _can_auto_refresh_lingowhale():
+                    logger.warning(f"语鲸 {path} 返回 HTTP 401，尝试自动续期后重试")
+                    rr = await refresh_lingowhale_tokens(persist=True, force=True)
+                    if rr.get("success"):
+                        continue
+                if resp.status != 200:
+                    logger.error(f"语鲸 {path} 返回非200状态: {resp.status}, {text[:200]}")
+                    return {"success": False, "error": f"HTTP {resp.status}", "data": None}
+                try:
+                    raw = json.loads(text)
+                except json.JSONDecodeError as e:
+                    logger.error(f"语鲸 {path} JSON 解析失败: {e}, {text[:200]}")
+                    return {"success": False, "error": f"JSON 解析失败: {e}", "data": None}
+
+        try:
+            data = _check_lingowhale_response(raw)
+            return {"success": True, "data": data, "error": None}
+        except LingowhaleAPIError as e:
+            if (
+                attempt == 0
+                and e.code in LINGOWHALE_RETRYABLE_AUTH_CODES
+                and _can_auto_refresh_lingowhale()
+            ):
+                logger.warning(f"语鲸 {path} 遇认证错误 (code={e.code})，尝试自动续期后重试")
+                rr = await refresh_lingowhale_tokens(persist=True, force=True)
+                if rr.get("success"):
+                    continue
+            logger.error(f"语鲸 {path} 失败: {e}")
+            return {"success": False, "error": str(e), "data": None}
+
+    return {"success": False, "error": "语鲸请求重试耗尽", "data": None}
+
+
 async def fetch_lingowhale_daily(user_id: Optional[str] = None,
                                 cursor: Optional[str] = None,
                                 limit: int = 10) -> Dict[str, Any]:
     """抓取语鲸每日专属日报列表 (lingowhale_daily/list)"""
+    if not settings.LINGOWHALE_TOKEN and _can_auto_refresh_lingowhale():
+        await refresh_lingowhale_tokens(persist=True, force=False)
     token = settings.LINGOWHALE_TOKEN
     if not token:
         return {"success": False, "error": "语鲸 token 未配置 (LINGOWHALE_TOKEN)", "items": [], "count": 0}
@@ -774,31 +1044,14 @@ async def fetch_lingowhale_daily(user_id: Optional[str] = None,
         return {"success": False, "error": "语鲸 b-id 未配置 (LINGOWHALE_B_ID, 浏览器 F12 复制)", "items": [], "count": 0}
 
     try:
-        import aiohttp
-        url = f"{settings.LINGOWHALE_API_URL.rstrip('/')}/lingowhale_daily/list"
-        headers = _build_lingowhale_auth_headers()
         payload: Dict[str, Any] = {"user_id": uid, "limit": limit}
         if cursor is not None:
             payload["cursor"] = cursor
 
-        async with _create_session() as session:
-            async with session.post(url, json=payload, headers=headers,
-                                    timeout=aiohttp.ClientTimeout(total=20), proxy=settings.PROXY_URL) as resp:
-                text = await resp.text()
-                if resp.status != 200:
-                    logger.error(f"语鲸 API 返回非200状态: {resp.status}, {text[:200]}")
-                    return {"success": False, "error": f"HTTP {resp.status}", "items": [], "count": 0}
-                try:
-                    raw = json.loads(text)
-                except json.JSONDecodeError as e:
-                    logger.error(f"语鲸响应解析失败: {e}, {text[:200]}")
-                    return {"success": False, "error": f"JSON 解析失败: {e}", "items": [], "count": 0}
-
-        try:
-            data = _check_lingowhale_response(raw)
-        except LingowhaleAPIError as e:
-            logger.error(f"语鲸 daily/list 失败: {e}")
-            return {"success": False, "error": str(e), "items": [], "count": 0}
+        res = await _lingowhale_api_post("lingowhale_daily/list", json_body=payload, timeout_sec=20)
+        if not res.get("success"):
+            return {"success": False, "error": res.get("error") or "请求失败", "items": [], "count": 0}
+        data = res["data"]
 
         daily_list = data.get("daily_list") or []
         items = []
@@ -1054,8 +1307,9 @@ def _flatten_lingowhale_detail_to_summary(
 
 async def fetch_lingowhale_daily_detail(daily_id: str) -> Dict[str, Any]:
     """抓取语鲸每日日报详情 (lingowhale_daily/get)"""
-    token = settings.LINGOWHALE_TOKEN
-    if not token:
+    if not settings.LINGOWHALE_TOKEN and _can_auto_refresh_lingowhale():
+        await refresh_lingowhale_tokens(persist=True, force=False)
+    if not settings.LINGOWHALE_TOKEN:
         return {"success": False, "error": "语鲸 token 未配置 (LINGOWHALE_TOKEN)", "data": None}
     if not daily_id:
         return {"success": False, "error": "daily_id 不能为空", "data": None}
@@ -1063,30 +1317,11 @@ async def fetch_lingowhale_daily_detail(daily_id: str) -> Dict[str, Any]:
         return {"success": False, "error": "语鲸 b-id 未配置 (LINGOWHALE_B_ID)", "data": None}
 
     try:
-        import aiohttp
-        url = f"{settings.LINGOWHALE_API_URL.rstrip('/')}/lingowhale_daily/get"
-        headers = _build_lingowhale_auth_headers()
-
-        async with _create_session() as session:
-            async with session.post(url, json={"daily_id": daily_id}, headers=headers,
-                                    timeout=aiohttp.ClientTimeout(total=20), proxy=settings.PROXY_URL) as resp:
-                text = await resp.text()
-                if resp.status != 200:
-                    logger.error(f"语鲸 daily/get 非200: {resp.status}, {text[:200]}")
-                    return {"success": False, "error": f"HTTP {resp.status}", "data": None}
-                try:
-                    raw = json.loads(text)
-                except json.JSONDecodeError as e:
-                    logger.error(f"语鲸 daily/get JSON 解析失败: {e}, {text[:200]}")
-                    return {"success": False, "error": f"JSON 解析失败: {e}", "data": None}
-
-        try:
-            data = _check_lingowhale_response(raw)
-        except LingowhaleAPIError as e:
-            logger.error(f"语鲸 daily/get 业务错误: {e}")
-            return {"success": False, "error": str(e), "data": None}
-
-        return {"success": True, "data": data}
+        return await _lingowhale_api_post(
+            "lingowhale_daily/get",
+            json_body={"daily_id": daily_id},
+            timeout_sec=20,
+        )
     except Exception as e:
         logger.error(f"抓取语鲸每日日报详情失败: {e}")
         return {"success": False, "error": str(e), "data": None}
@@ -1094,24 +1329,19 @@ async def fetch_lingowhale_daily_detail(daily_id: str) -> Dict[str, Any]:
 
 async def fetch_lingowhale_entry_detail(entry_id: str) -> Dict[str, Any]:
     """抓取语鲸单篇文章完整正文与原文链接 (POST /lingowhale/v1/entry_detail/get)"""
-    token = settings.LINGOWHALE_TOKEN
-    if not token or not entry_id or not settings.LINGOWHALE_B_ID:
+    if not settings.LINGOWHALE_TOKEN and _can_auto_refresh_lingowhale():
+        await refresh_lingowhale_tokens(persist=True, force=False)
+    if not settings.LINGOWHALE_TOKEN or not entry_id or not settings.LINGOWHALE_B_ID:
         return {"success": False, "error": "语鲸凭证或 entry_id 缺失", "data": None}
     try:
-        url = f"{settings.LINGOWHALE_API_URL.rstrip('/')}/entry_detail/get"
-        headers = _build_lingowhale_auth_headers()
-        async with _create_session() as session:
-            async with session.post(
-                url,
-                params={"entry_id": entry_id},
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=15),
-                proxy=settings.PROXY_URL,
-            ) as resp:
-                if resp.status != 200:
-                    return {"success": False, "error": f"HTTP {resp.status}", "data": None}
-                raw = json.loads(await resp.text())
-        data = _check_lingowhale_response(raw)
+        api_res = await _lingowhale_api_post(
+            "entry_detail/get",
+            params={"entry_id": entry_id},
+            timeout_sec=15,
+        )
+        if not api_res.get("success"):
+            return {"success": False, "error": api_res.get("error") or "请求失败", "data": None}
+        data = api_res["data"]
         res = data.get("resource") or {}
         if not isinstance(res, dict):
             return {"success": False, "error": "缺少 resource 字段", "data": None}
@@ -1202,19 +1432,18 @@ async def enrich_lingowhale_items_fulltext(
 
 def check_lingowhale_token_expiration() -> Dict[str, Any]:
     """检查语鲸 token 过期状态"""
-    import time
-    from datetime import datetime
-    
     result = {
         "access_token": {"configured": False, "expired": False, "expires_at": None, "days_remaining": None},
         "auth_token": {"configured": False, "expired": False, "expires_at": None, "days_remaining": None},
+        "auto_refresh_enabled": bool(settings.LINGOWHALE_AUTO_REFRESH),
+        "can_auto_refresh": _can_auto_refresh_lingowhale(),
         "needs_warning": False,
         "warning_message": "",
     }
-    
+
     now = int(time.time())
-    warning_days = 3
-    
+    warning_days = max(0, int(settings.LINGOWHALE_REFRESH_THRESHOLD_DAYS))
+
     token = settings.LINGOWHALE_TOKEN
     if token:
         claims = _decode_lingowhale_jwt(token)
@@ -1230,7 +1459,7 @@ def check_lingowhale_token_expiration() -> Dict[str, Any]:
         else:
             result["access_token"]["configured"] = True
             result["access_token"]["expired"] = True
-    
+
     auth_token = settings.LINGOWHALE_AUTH_TOKEN
     if auth_token:
         claims = _decode_lingowhale_jwt(auth_token)
@@ -1246,27 +1475,36 @@ def check_lingowhale_token_expiration() -> Dict[str, Any]:
         else:
             result["auth_token"]["configured"] = True
             result["auth_token"]["expired"] = True
-    
+
     warnings = []
-    
+
     at = result["access_token"]
     if at["configured"]:
         if at["expired"]:
             warnings.append("access-token 已过期")
         elif at["days_remaining"] is not None and at["days_remaining"] <= warning_days:
             warnings.append(f"access-token 将在 {at['days_remaining']} 天后过期")
-    
+
     auth = result["auth_token"]
     if auth["configured"]:
         if auth["expired"]:
             warnings.append("auth-token 已过期")
         elif auth["days_remaining"] is not None and auth["days_remaining"] <= warning_days:
             warnings.append(f"auth-token 将在 {auth['days_remaining']} 天后过期")
-    
+
     result["needs_warning"] = bool(warnings)
     if warnings:
-        result["warning_message"] = "⚠️ 语鲸 Token 状态异常：\n" + "\n".join(f"• {w}" for w in warnings) + "\n\n请尽快更新，否则日报推送将失败。\n更新方式：浏览器登录 lingowhale.com → F12 → Network → 复制 access-token / auth-token / b-id"
-    
+        hint = (
+            "自动续期已启用且 auth-token 有效，下次任务或手动调用 /api/v1/lingowhale/refresh 将自动刷新。"
+            if result["can_auto_refresh"]
+            else "自动续期不可用或 auth-token 已失效，请重新登录 lingowhale.com → F12 → Network 复制 access-token / auth-token / b-id（或 POST /api/v1/lingowhale/credentials）。"
+        )
+        result["warning_message"] = (
+            "⚠️ 语鲸 Token 状态异常：\n"
+            + "\n".join(f"• {w}" for w in warnings)
+            + f"\n\n{hint}"
+        )
+
     return result
 
 

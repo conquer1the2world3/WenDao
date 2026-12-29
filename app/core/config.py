@@ -91,12 +91,15 @@ class Settings(BaseSettings):
 
     # 语鲸 (lingowhale.com) 数据源配置
     LINGOWHALE_API_URL: str = "https://api-public.lingowhale.com/api/lingowhale/v1"
+    LINGOWHALE_PASSPORT_URL: str = "https://api-passport.shenyandayi.com"
     LINGOWHALE_USER_ID: str = ""
     LINGOWHALE_TOKEN: str = ""
     LINGOWHALE_AUTH_TOKEN: str = ""
     LINGOWHALE_B_ID: str = ""
     LINGOWHALE_GUEST_ID: str = ""
     LINGOWHALE_TRACE_ID: str = ""
+    LINGOWHALE_AUTO_REFRESH: bool = True
+    LINGOWHALE_REFRESH_THRESHOLD_DAYS: int = 3
 
     # RSS 数据源配置（可改为自部署 RSSHub 地址或任意 RSS/Atom 源）
     RSSHUB_BASE_URL: str = "https://rsshub.app"
