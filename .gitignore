@@ -36,3 +36,8 @@ dump.rdb
 
 # 本地 GitHub Actions runner（含 .credentials 密钥，禁止提交）
 actions-runner/
+
+# Documentation (keep locally only; keep runtime prompt templates in profiles/)
+docs/
+*.md
+!profiles/**/*.md

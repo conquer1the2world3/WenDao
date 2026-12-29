@@ -7,6 +7,28 @@
 # ==============================================================================
 
 services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-wendao}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-wendao}"
+      POSTGRES_DB: "${POSTGRES_DB:-wendao}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-wendao} -d ${POSTGRES_DB:-wendao}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - subscription-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   redis:
     image: redis:7-alpine
     restart: unless-stopped
@@ -34,13 +56,16 @@ services:
     ports:
       - "${APP_PORT:-8000}:8000"
     depends_on:
+      postgres:
+        condition: service_healthy
       redis:
         condition: service_healthy
     env_file:
       - path: .env
         required: false
     environment:
-      # 始终指向本编排内的独立 Redis 容器，不依赖宿主机/WSL 的 Redis
+      # 始终指向本编排内的独立 Postgres 与 Redis 容器，不依赖宿主机/WSL
+      DATABASE_URL: "postgresql+asyncpg://${POSTGRES_USER:-wendao}:${POSTGRES_PASSWORD:-wendao}@postgres:5432/${POSTGRES_DB:-wendao}"
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       HOST: "0.0.0.0"
@@ -83,6 +108,8 @@ services:
       - monitoring
 
 volumes:
+  postgres_data:
+    driver: local
   redis_data:
     driver: local
   app_logs:

@@ -695,49 +695,77 @@ class Scheduler:
             logger.error(f"监控队列时发生错误: {e}")
 
     async def check_cron_triggers(self):
-        """检查定时触发订阅"""
+        """检查 v2.0 Source 抓取与 DigestRule 定时推送触发"""
         try:
             from croniter import croniter
-            from datetime import datetime
-
-            subs = await redis_client.get_all_cron_subscriptions()
-            # 收集处于启用状态的综合资讯池 ID：已归属启用中池子的图文子源不再单独定时触发（多媒体与独立订阅除外）
-            active_pool_ids = set()
-            for sub in subs:
-                sdata = sub.get("data") or {}
-                if sdata.get("type") == "digest_pool":
-                    pid = str((sdata.get("config") or {}).get("pool_id") or "default").strip() or "default"
-                    active_pool_ids.add(pid)
+            from sqlalchemy import select
+            from app.core.database import get_session_factory
+            from app.models.v2 import DigestRule, Source
+            from app.services.source_service import fetch_and_ingest_source
+            from app.services.digest_service import digest_service
 
             now = datetime.now()
-            for sub in subs:
-                cron_expr = sub.get("cron")
-                if not cron_expr:
-                    continue
-                try:
-                    if not croniter.match(cron_expr, now):
-                        continue
-                except (ValueError, KeyError):
-                    logger.warning(f"无效的cron表达式: {cron_expr} for {sub['subscription_id']}")
-                    continue
+            factory = get_session_factory()
 
-                subscription_data = sub.get("data")
-                if subscription_data:
-                    member_pool_id = get_subscription_pool_id(subscription_data)
-                    if member_pool_id and member_pool_id in active_pool_ids:
-                        logger.info(
-                            f"图文订阅 {sub['subscription_id']} 已归属综合资讯池 '{member_pool_id}'，跳过单独定时推送"
+            # 1. Trigger Source fetch_cron jobs
+            async with factory() as session:
+                sources = (
+                    await session.execute(
+                        select(Source).where(
+                            Source.enabled.is_(True),
+                            Source.fetch_cron.is_not(None),
                         )
-                        continue
-                    logger.info(f"定时触发订阅: {sub['subscription_id']} ({cron_expr})")
-                    await redis_client.enqueue_subscription(subscription_data)
-                    await redis_client.set_subscription_status(
-                        sub["subscription_id"], "pending"
                     )
-                    # 一次性提醒触发后自动移除cron订阅，避免重复
-                    if subscription_data.get("config", {}).get("reminder_once"):
-                        await redis_client.remove_cron_subscription(sub["subscription_id"])
-                        logger.info(f"一次性提醒已移除cron: {sub['subscription_id']}")
+                ).scalars().all()
+                due_source_ids = []
+                for src in sources:
+                    try:
+                        if src.fetch_cron and croniter.match(src.fetch_cron, now):
+                            due_source_ids.append((src.id, src.name))
+                    except (ValueError, KeyError):
+                        logger.warning(f"无效的 Source cron: {src.fetch_cron} ({src.name})")
+
+            for src_id, src_name in due_source_ids:
+                async def _run_source(sid=src_id, sname=src_name):
+                    async with factory() as s:
+                        obj = await s.get(Source, sid)
+                        if obj and obj.enabled:
+                            try:
+                                await fetch_and_ingest_source(s, obj)
+                            except Exception as exc:
+                                logger.error(f"定时抓取 Source 失败 [{sname}]: {exc}")
+                asyncio.create_task(_run_source())
+
+            # 2. Trigger DigestRule cron_expression jobs
+            async with factory() as session:
+                rules = (
+                    await session.execute(
+                        select(DigestRule).where(
+                            DigestRule.enabled.is_(True),
+                            DigestRule.cron_expression.is_not(None),
+                        )
+                    )
+                ).scalars().all()
+                due_rule_ids = []
+                for rule in rules:
+                    try:
+                        if rule.cron_expression and croniter.match(rule.cron_expression, now):
+                            due_rule_ids.append((rule.id, rule.name))
+                    except (ValueError, KeyError):
+                        logger.warning(f"无效的 DigestRule cron: {rule.cron_expression} ({rule.name})")
+
+            for rule_id, rule_name in due_rule_ids:
+                async def _run_rule(rid=rule_id, rname=rule_name):
+                    async with factory() as s:
+                        obj = await s.get(DigestRule, rid)
+                        if obj and obj.enabled:
+                            try:
+                                logger.info(f"定时触发 DigestRule: {rname}")
+                                await digest_service.execute_rule(s, obj, fetch_first=True)
+                            except Exception as exc:
+                                logger.error(f"定时执行 DigestRule 失败 [{rname}]: {exc}")
+                asyncio.create_task(_run_rule())
+
         except Exception as e:
             logger.error(f"检查定时触发时发生错误: {e}")
 

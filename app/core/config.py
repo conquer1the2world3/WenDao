@@ -14,7 +14,7 @@ class Settings(BaseSettings):
 
     # 应用配置
     APP_NAME: str = "AI自动化订阅助手"
-    VERSION: str = "1.0.0"
+    VERSION: str = "2.0.0"
     DEBUG: bool = True
     HOST: str = "0.0.0.0"
     PORT: int = 8000
@@ -44,6 +44,11 @@ class Settings(BaseSettings):
     # 维度不匹配时启动会自动清空 rag:embeddings 并重建索引。
     EMBEDDING_MODEL: str = "qwen3-embedding:8b"
     EMBEDDING_DIM: int = 4096
+
+    # PostgreSQL + pgvector 配置
+    DATABASE_URL: str = "postgresql+asyncpg://wendao:wendao@localhost:5432/wendao"
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 20
 
     # Redis配置
     REDIS_HOST: str = "localhost"
@@ -126,6 +131,8 @@ class Settings(BaseSettings):
     # 安全配置
     API_KEY_HEADER: str = "X-API-Key"
     API_KEYS: Union[list[str], str] = []  # 允许的API密钥列表
+    JWT_SECRET: str = ""  # 预留 JWT 扩展位（后续多用户支持）
+    JWT_ALGORITHM: str = "HS256"
     ALLOWED_PRIVATE_HOSTS: Union[list[str], str] = []  # 显式信任的自建内网域名/IP（SSRF白名单）
 
     @field_validator("TELEGRAM_ALLOWED_CHAT_IDS", "ALLOWED_PRIVATE_HOSTS", "EMAIL_TO", "API_KEYS", mode="before")
