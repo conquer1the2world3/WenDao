@@ -122,18 +122,21 @@ async def _fetch_raw_items_for_source(source: Source) -> List[Dict[str, Any]]:
         limit = int(cfg.get("lingowhale_limit", 1))
         max_pages = int(cfg.get("lingowhale_max_pages", 50))
         include_detail = bool(cfg.get("include_detail", True))
-        detail_max = int(cfg.get("lingowhale_detail_max", 0))
+        detail_max = int(cfg.get("lingowhale_detail_max") or max(limit, 1))
         page_size = int(cfg.get("lingowhale_page_size", 20))
+        user_id = cfg.get("user_id") or None
         fetch_res = await fetch_lingowhale_daily_all(
-            limit=limit,
+            user_id=user_id,
+            page_size=page_size,
             max_pages=max_pages,
             include_detail=include_detail,
-            detail_max=detail_max,
-            page_size=page_size,
+            detail_max_pages=detail_max,
         )
         if not fetch_res.get("success"):
             raise RuntimeError(fetch_res.get("error") or "语鲸日报抓取失败")
-        dailies = fetch_res.get("items") or []
+        dailies = list(fetch_res.get("items") or [])
+        if limit > 0:
+            dailies = dailies[:limit]
         flat_items = flatten_lingowhale_dailies_to_items(dailies)
         if cfg.get("lingowhale_fetch_full_text", False) and flat_items:
             await enrich_lingowhale_items_fulltext(flat_items)
@@ -143,11 +146,13 @@ async def _fetch_raw_items_for_source(source: Source) -> List[Dict[str, Any]]:
         view = normalize_folo_view(cfg.get("folo_view") or "articles")
         limit = int(cfg.get("folo_limit", 10))
         token = cfg.get("folo_token") or None
-        res = await _content_fetcher.fetch_folo_entries(
-            view=view,
-            limit=limit,
+        unread_only = bool(cfg.get("unread_only", True))
+        res = await _content_fetcher.fetch_folo_timeline(
             token=token,
-            unread_only=bool(cfg.get("unread_only", True)),
+            limit=limit,
+            view=view,
+            unread_only=unread_only,
+            required_unread=limit if unread_only else None,
         )
         if not res.get("success"):
             raise RuntimeError(res.get("error") or f"Folo({view}) 抓取失败")
@@ -168,16 +173,31 @@ async def _fetch_raw_items_for_source(source: Source) -> List[Dict[str, Any]]:
         feed_url = resolve_rss_feed_url(cfg)
         if not feed_url:
             raise RuntimeError("RSS 源缺少 feed_url 或 rsshub_route")
-        limit = int(cfg.get("rss_limit", settings.RSS_DEFAULT_LIMIT))
-        extract_full_text = bool(cfg.get("extract_full_text", False))
-        res = await fetch_rss_feed(
-            feed_url,
-            limit=limit,
-            extract_full_text=extract_full_text,
-        )
+        limit = max(1, min(int(cfg.get("rss_limit", settings.RSS_DEFAULT_LIMIT)), 50))
+        res = await fetch_rss_feed(feed_url, limit=limit)
         if not res.get("success"):
             raise RuntimeError(res.get("error") or f"RSS 抓取失败: {feed_url}")
-        return list(res.get("items") or [])
+        items = list(res.get("items") or [])
+        if items and cfg.get("extract_full_text"):
+            import asyncio
+            from app.services.extractors import extract_article_text
+
+            sem = asyncio.Semaphore(3)
+
+            async def _extract_one(it: Dict[str, Any]) -> None:
+                u = str(it.get("url") or it.get("link") or "").strip()
+                if not u:
+                    return
+                async with sem:
+                    try:
+                        extracted = await extract_article_text(u)
+                        if extracted and len(extracted) > len(str(it.get("content") or it.get("summary") or "")):
+                            it["content"] = extracted
+                    except Exception:
+                        pass
+
+            await asyncio.gather(*[_extract_one(it) for it in items])
+        return items
 
     if provider == ProviderType.REMINDER.value:
         msg = str(cfg.get("message") or source.name).strip()
@@ -368,6 +388,8 @@ async def fetch_and_ingest_source(
     """Fetch upstream content for a Source, ingest into Item pool, and update Source stats."""
     t0 = time.monotonic()
     now = datetime.now(timezone.utc)
+    source_id = source.id
+    source_name = source.name
     try:
         raw_items = await _fetch_raw_items_for_source(source)
         inserted, merged, _ = await ingest_raw_items(session, source, raw_items)
@@ -378,11 +400,11 @@ async def fetch_and_ingest_source(
         await session.commit()
         duration_ms = int((time.monotonic() - t0) * 1000)
         logger.info(
-            f"Source 抓取完成 [{source.name}]: fetched={len(raw_items)}, "
+            f"Source 抓取完成 [{source_name}]: fetched={len(raw_items)}, "
             f"inserted={inserted}, merged={merged}, {duration_ms}ms"
         )
         return {
-            "source_id": str(source.id),
+            "source_id": str(source_id),
             "fetched": len(raw_items),
             "inserted": inserted,
             "merged_duplicates": merged,
@@ -390,9 +412,9 @@ async def fetch_and_ingest_source(
         }
     except Exception as exc:
         await session.rollback()
-        # Persist error status on source
+        # Persist error status on source using captured source_id (avoid touching expired ORM attrs)
         try:
-            src_row = await session.get(Source, source.id)
+            src_row = await session.get(Source, source_id)
             if src_row is not None:
                 src_row.last_fetched_at = now
                 src_row.last_status = "error"
@@ -400,7 +422,7 @@ async def fetch_and_ingest_source(
                 await session.commit()
         except Exception:
             await session.rollback()
-        logger.error(f"Source 抓取失败 [{source.name}]: {exc}")
+        logger.error(f"Source 抓取失败 [{source_name}]: {exc}")
         raise
 
 

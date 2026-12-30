@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.database import get_session_factory
 from app.core.run_store import run_store
@@ -134,11 +135,12 @@ class DigestService:
                     s = await sub_sess.get(Source, src_id)
                     if s is None:
                         return None
+                    sname = s.name
                     try:
                         res = await fetch_and_ingest_source(sub_sess, s)
-                        return s.name, res
+                        return sname, res
                     except Exception as exc:
-                        return s.name, {"error": str(exc)}
+                        return sname, {"error": str(exc)}
 
             if src_rows:
                 results = await asyncio.gather(*[_fetch_one(s.id) for s in src_rows])
@@ -146,10 +148,11 @@ class DigestService:
                     if pair:
                         source_stats[pair[0]] = pair[1]
 
-        # 2. Load candidate NEW items for this category
+        # 2. Load candidate NEW items for this category (eager-load source_links)
         cand_rows = (
             await session.execute(
                 select(Item)
+                .options(selectinload(Item.source_links))
                 .where(
                     Item.category == rule.category,
                     Item.status == ItemStatus.NEW.value,
