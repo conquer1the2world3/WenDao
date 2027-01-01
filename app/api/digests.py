@@ -6,14 +6,16 @@ import logging
 from typing import List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, Query, status
+from fastapi import APIRouter, Body, Depends, Query, Response, status
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import api_error, require_api_key
-from app.core.database import get_db
+from app.core.database import get_db, get_session_factory
+from app.core.task_manager import task_manager
 from app.models.v2 import DigestRule, DigestRun, Item
 from app.schemas.v2 import (
+    AsyncTaskResponse,
     DigestRuleCreateRequest,
     DigestRuleResponse,
     DigestRulesListResponse,
@@ -137,9 +139,10 @@ async def delete_digest_rule(
     return {"deleted": True, "id": str(rule_id)}
 
 
-@router.post("/rules/{rule_id}/trigger", response_model=DigestRunResponse)
+@router.post("/rules/{rule_id}/trigger")
 async def trigger_digest_rule(
     rule_id: UUID,
+    response: Response,
     body: Optional[DigestTriggerRequest] = Body(default=None),
     db: AsyncSession = Depends(get_db),
     _=Depends(require_api_key),
@@ -148,6 +151,31 @@ async def trigger_digest_rule(
     if rule is None:
         raise api_error(status.HTTP_404_NOT_FOUND, code="DIGEST_RULE_NOT_FOUND", detail="推送规则不存在")
     fetch_first = body.fetch_first if body is not None else True
+    async_mode = body.async_mode if body is not None else True
+
+    if async_mode:
+        rule_name = rule.name
+        rule_uuid = rule.id
+
+        async def _run_digest() -> dict:
+            factory = get_session_factory()
+            async with factory() as bg_db:
+                bg_rule = await bg_db.get(DigestRule, rule_uuid)
+                if bg_rule is None:
+                    raise RuntimeError("推送规则已被删除")
+                run = await digest_service.execute_rule(bg_db, bg_rule, fetch_first=fetch_first)
+                return digest_run_to_dict(run)
+
+        snap = await task_manager.submit(
+            kind="digest_trigger",
+            target_id=str(rule_uuid),
+            target_name=rule_name,
+            dedup_key=f"digest_rule:{rule_uuid}",
+            runner=_run_digest,
+        )
+        response.status_code = status.HTTP_202_ACCEPTED
+        return AsyncTaskResponse(**snap)
+
     try:
         run = await digest_service.execute_rule(db, rule, fetch_first=fetch_first)
         return DigestRunResponse(**digest_run_to_dict(run))

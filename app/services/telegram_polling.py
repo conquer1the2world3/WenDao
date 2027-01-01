@@ -9,7 +9,6 @@ import aiohttp
 from app.core.config import settings
 from app.core.redis_client import redis_client, ttl_until_midnight
 from app.core.url_security import is_local_url
-from app.models.subscription import SubscriptionTrack, classify_subscription_track, get_subscription_pool_id
 from app.services.ai_service import AIService
 from app.services.notification_service import NotificationService, _build_audio_message_text
 from app.services.rag_service import rag_service
@@ -949,63 +948,121 @@ class TelegramPolling:
         await self._send_with_keyboard(chat_id, text, markup)
 
     TYPE_DISPLAY = {
-        "digest_pool": "综合资讯池",
-        "news": "news",
-        "folo": "folo",
+        "zhihu": "知乎热榜",
         "lingowhale": "语鲸日报",
-        "weather": "weather",
-        "stock": "stock",
-        "reminder": "reminder",
-        "monitoring": "monitoring",
-        "data_sync": "data_sync",
-        "rss": "RSS订阅",
-        "custom": "custom",
+        "folo": "folo",
+        "rss": "RSS",
+        "weather": "天气",
+        "stock": "股票",
+        "reminder": "提醒",
+        "custom": "自定义",
+    }
+
+    CATEGORY_ICON = {
+        "news": "📰",
+        "article": "📄",
+        "podcast": "🎧",
+        "media": "🎬",
+        "weather": "🌤️",
+        "stock": "📈",
+        "reminder": "⏰",
+        "custom": "🛠️",
     }
 
     @classmethod
     def _format_track_label(cls, sub: Dict[str, Any]) -> str:
-        """返回带赛道分类的订阅展示标签（综合资讯池 / 池成员 / 多媒体 / 工具提醒）。"""
-        raw_type = str(sub.get("type") or "")
-        cfg = sub.get("config") or {}
-        track = classify_subscription_track(raw_type, cfg)
-        base = cls.TYPE_DISPLAY.get(raw_type, raw_type)
-        if track == SubscriptionTrack.POOL_AGGREGATOR:
-            return "🗂️ 综合资讯池"
-        if track == SubscriptionTrack.MULTIMEDIA:
-            fv = str(cfg.get("folo_view") or "").strip().lower()
-            if fv in ("4", "audio", "audios"):
-                return "🎧 多媒体·播客"
-            if fv in ("3", "video", "videos"):
-                return "🎬 多媒体·视频"
-            if fv in ("2", "picture", "pictures", "image", "images"):
-                return "🖼️ 多媒体·图集"
-            return f"🎬 多媒体·{base}"
-        if track == SubscriptionTrack.POOL_SOURCE:
-            pid = get_subscription_pool_id(sub)
-            return f"📰 {base}·池({pid})" if pid else base
-        return base
+        """返回 v2 分类与采集器展示标签。"""
+        cat = str(sub.get("category") or "")
+        icon = cls.CATEGORY_ICON.get(cat, "•")
+        if sub.get("_v2_kind") == "rule":
+            return f"{icon} 规则·{cat}"
+        provider = str(sub.get("provider") or sub.get("type") or "")
+        base = cls.TYPE_DISPLAY.get(provider, provider)
+        return f"{icon} {base}" if cat else base
+
+    @staticmethod
+    def _adapt_source_for_bot(src: Dict[str, Any]) -> Dict[str, Any]:
+        """Adapt v2 Source payload to the unified Bot display dict."""
+        if not src or "id" not in src:
+            return src
+        enabled = bool(src.get("enabled", True))
+        last_status = src.get("last_status")
+        if not enabled:
+            status = "paused"
+        elif last_status == "error":
+            status = "failed"
+        else:
+            status = "active"
+        return {
+            **src,
+            "_v2_kind": "source",
+            "type": src.get("provider", "custom"),
+            "status": status,
+            "cron_expression": src.get("fetch_cron"),
+            "config": dict(src.get("fetch_config") or {}),
+            "ai_style": src.get("category", "news"),
+            "notification_method": "pool",
+        }
+
+    @staticmethod
+    def _adapt_rule_for_bot(rule: Dict[str, Any]) -> Dict[str, Any]:
+        """Adapt v2 DigestRule payload to the unified Bot config/display dict."""
+        if not rule or "id" not in rule:
+            return rule
+        enabled = bool(rule.get("enabled", True))
+        return {
+            **rule,
+            "_v2_kind": "rule",
+            "type": f"rule:{rule.get('category', 'news')}",
+            "status": "active" if enabled else "paused",
+            "config": {
+                "score_threshold": rule.get("score_threshold"),
+                "max_items": rule.get("max_items"),
+                "default_source_limit": rule.get("default_source_limit"),
+                "topic_dedup": rule.get("topic_dedup"),
+                "enable_enrichment": rule.get("enable_enrichment"),
+                "enrich_top_n": rule.get("enrich_top_n"),
+                "scoring_rubric": rule.get("scoring_rubric"),
+                "profile": rule.get("profile"),
+                "enable_scoring": rule.get("enable_scoring"),
+            },
+        }
 
     async def _fetch_all_subscriptions(self) -> List[Dict[str, Any]]:
-        data = await self._call_api("GET", "/api/v1/subscriptions/?page=1&page_size=100")
-        return data.get("items", [])
+        data = await self._call_api("GET", "/api/v1/sources")
+        return [self._adapt_source_for_bot(s) for s in (data.get("items") or [])]
+
+    async def _fetch_all_rules(self) -> List[Dict[str, Any]]:
+        data = await self._call_api("GET", "/api/v1/digests/rules")
+        return [self._adapt_rule_for_bot(r) for r in (data.get("items") or [])]
+
+    async def _fetch_entity_by_id(self, entity_id: str) -> Optional[Dict[str, Any]]:
+        """Lookup a v2 DigestRule or Source by UUID."""
+        rule = await self._call_api("GET", f"/api/v1/digests/rules/{entity_id}")
+        if rule and "id" in rule and "category" in rule and "ai_style" in rule:
+            return self._adapt_rule_for_bot(rule)
+        src = await self._call_api("GET", f"/api/v1/sources/{entity_id}")
+        if src and "id" in src and "provider" in src:
+            return self._adapt_source_for_bot(src)
+        return None
 
     async def _resolve_subscriptions(self, query: str) -> List[Dict[str, Any]]:
-        """按完整 ID / ID 前缀 / 订阅名称模糊匹配订阅（无需复制完整 UUID）。"""
+        """按完整 ID / ID 前缀 / 名称模糊匹配 v2 信息源或推送规则。"""
         token = (query or "").strip()
         if not token:
             return []
-        direct = await self._call_api("GET", f"/api/v1/subscriptions/{token}")
-        if direct and "id" in direct:
+        direct = await self._fetch_entity_by_id(token)
+        if direct:
             return [direct]
 
-        all_subs = await self._fetch_all_subscriptions()
+        all_items = (await self._fetch_all_rules()) + (await self._fetch_all_subscriptions())
         # 1. ID 前缀匹配
-        prefix_matches = [s for s in all_subs if str(s.get("id", "")).startswith(token)]
+        prefix_matches = [s for s in all_items if str(s.get("id", "")).startswith(token)]
         if prefix_matches:
             return prefix_matches
         # 2. 名称子串匹配（不区分大小写）
         ql = token.lower()
-        return [s for s in all_subs if ql in str(s.get("name", "")).lower()]
+        return [s for s in all_items if ql in str(s.get("name", "")).lower()]
 
     async def _send_picker_for_op(
         self,
@@ -1095,17 +1152,11 @@ class TelegramPolling:
         return "\n".join(lines), {"inline_keyboard": rows}
 
     async def _cmd_list(self, chat_id: int, args: list):
-        data = await self._call_api("GET", "/api/v1/subscriptions/")
-        items = data.get("items", [])
+        items = await self._fetch_all_subscriptions()
         if not items:
-            await self._send_text(chat_id, "\u6682\u65e0\u8ba2\u9605\u3002")
+            await self._send_text(chat_id, "\u6682\u65e0\u4fe1\u606f\u6e90\u3002")
             return
-        total = data.get("total", len(items))
-        if total > len(items):
-            all_data = await self._call_api("GET", "/api/v1/subscriptions/?page=1&page_size=100")
-            items = all_data.get("items", items)
-            total = all_data.get("total", len(items))
-        text, markup = self._render_list_page(items, total, page=1)
+        text, markup = self._render_list_page(items, len(items), page=1)
         await self._send_with_keyboard(chat_id, text, markup)
 
     async def _render_sub_card(self, data: Dict[str, Any], banner: str = "") -> tuple[str, dict]:
@@ -1134,8 +1185,6 @@ class TelegramPolling:
             highlights.append(f"评分≥{config['score_threshold']}")
         if config.get("max_items"):
             highlights.append(f"上限{config['max_items']}条")
-        if config.get("dedup_seen"):
-            highlights.append("持久去重")
         if config.get("topic_dedup"):
             highlights.append("主题去重")
         if config.get("enable_enrichment"):
@@ -1163,11 +1212,8 @@ class TelegramPolling:
             if lw_limit is not None:
                 lines.append(f"期数: {lw_limit}")
 
-        if status in ("failed", "retrying", "cancelled"):
-            detail = await self._call_api("GET", f"/api/v1/subscriptions/{sid}/status")
-            err = detail.get("status", {}).get("error") or detail.get("status", {}).get("reason")
-            if err:
-                lines.append(f"❗ 错误: <code>{html.escape(str(err)[:180], quote=False)}</code>")
+        if status in ("failed", "retrying", "cancelled") and data.get("last_error"):
+            lines.append(f"❗ 错误: <code>{html.escape(str(data['last_error'])[:180], quote=False)}</code>")
 
         lines.append(f"ID: <code>{sid[:8]}…</code>")
 
@@ -1226,8 +1272,12 @@ class TelegramPolling:
             await self._send_picker_for_op(chat_id, "tr", f"找到 {len(matches)} 个匹配订阅，点击触发：", matches)
             return
         sub = matches[0]
-        data = await self._call_api("POST", f"/api/v1/subscriptions/{sub['id']}/trigger")
-        msg = data.get("message") or data.get("detail", "触发失败")
+        if sub.get("_v2_kind") == "rule":
+            data = await self._call_api("POST", f"/api/v1/digests/rules/{sub['id']}/trigger", {"fetch_first": True})
+            msg = f"推送完成（入选 {len(data.get('item_ids') or [])} 条）" if "id" in data else data.get("detail", "触发失败")
+        else:
+            data = await self._call_api("POST", f"/api/v1/sources/{sub['id']}/fetch")
+            msg = f"抓取完成（抓回 {data.get('fetched', 0)} / 新增 {data.get('inserted', 0)}）" if "fetched" in data else data.get("detail", "抓取失败")
         await self._send_text(chat_id, f"⚡ <b>{html.escape(str(sub.get('name', '')), quote=False)}</b>：{html.escape(str(msg), quote=False)}")
 
     async def _send_delete_confirm(
@@ -1265,11 +1315,15 @@ class TelegramPolling:
 
     async def _handle_delete_confirm(self, cq_id: str, chat_id: str, message_id: int, action: str = "", sub_id: str = ""):
         if action == "yes":
-            data = await self._call_api("DELETE", f"/api/v1/subscriptions/{sub_id}")
+            entity = await self._fetch_entity_by_id(sub_id)
+            if entity and entity.get("_v2_kind") == "rule":
+                data = await self._call_api("DELETE", f"/api/v1/digests/rules/{sub_id}")
+            else:
+                data = await self._call_api("DELETE", f"/api/v1/sources/{sub_id}?delete_items=false")
             if "detail" in data:
                 await self._edit_message(chat_id, message_id, f"\u5220\u9664\u5931\u8d25: {data['detail']}")
             else:
-                await self._edit_message(chat_id, message_id, "\u2705 \u5df2\u5220\u9664\u8ba2\u9605")
+                await self._edit_message(chat_id, message_id, "\u2705 \u5df2\u5220\u9664")
         else:
             await self._edit_message(chat_id, message_id, "\u5df2\u53d6\u6d88\u5220\u9664")
         await self._answer_callback(cq_id)
@@ -1303,8 +1357,12 @@ class TelegramPolling:
             await self._send_picker_for_op(chat_id, "rt", f"找到 {len(matches)} 个匹配订阅，点击重试：", matches)
             return
         sub = matches[0]
-        data = await self._call_api("POST", f"/api/v1/subscriptions/{sub['id']}/retry")
-        msg = data.get("message") or data.get("detail", "重试失败")
+        if sub.get("_v2_kind") == "rule":
+            data = await self._call_api("POST", f"/api/v1/digests/rules/{sub['id']}/trigger", {"fetch_first": True})
+            msg = f"重跑完成（入选 {len(data.get('item_ids') or [])} 条）" if "id" in data else data.get("detail", "重试失败")
+        else:
+            data = await self._call_api("POST", f"/api/v1/sources/{sub['id']}/fetch")
+            msg = f"重抓完成（抓回 {data.get('fetched', 0)} / 新增 {data.get('inserted', 0)}）" if "fetched" in data else data.get("detail", "重试失败")
         await self._send_text(chat_id, f"🔄 <b>{html.escape(str(sub.get('name', '')), quote=False)}</b>：{html.escape(str(msg), quote=False)}")
 
     async def _render_history_page(
@@ -1314,9 +1372,11 @@ class TelegramPolling:
         page_size: int = 6,
     ) -> tuple[str, dict]:
         page = max(1, int(page))
-        path = f"/api/v1/history/?page={page}&page_size={page_size}"
+        path = f"/api/v1/digests/runs?page={page}&page_size={page_size}"
         if subscription_id:
-            path += f"&subscription_id={subscription_id}"
+            ent = await self._fetch_entity_by_id(subscription_id)
+            if ent and ent.get("category"):
+                path += f"&category={ent['category']}"
         data = await self._call_api("GET", path)
         items = data.get("items", [])
         total = int(data.get("total", len(items)))
@@ -1330,12 +1390,13 @@ class TelegramPolling:
         header = f"📜 <b>最近推送记录</b>（共 {total} 条，第 {page}/{total_pages} 页）\n"
         lines = [header]
         for h in items:
-            source = html.escape(str(h.get("source") or h.get("subscription_name") or "?"), quote=False)
+            source = html.escape(str(h.get("category") or "?"), quote=False)
             date = html.escape(str(h.get("created_at", ""))[:16].replace("T", " "), quote=False)
+            cnt = len(h.get("item_ids") or [])
             ai_preview = html.escape(str(h.get("ai_summary") or "").replace("\n", " ")[:75], quote=False)
             tg_url = str(h.get("telegraph_url") or "").strip()
             link_part = f' · <a href="{html.escape(tg_url, quote=True)}">查看详情</a>' if tg_url else ""
-            lines.append(f"• [{date}] <b>{source}</b>{link_part}")
+            lines.append(f"• [{date}] <b>{source}</b> ({cnt}条){link_part}")
             if ai_preview:
                 lines.append(f"  {ai_preview}…")
 
@@ -1373,14 +1434,20 @@ class TelegramPolling:
             logger.warning(f"RAG进度消息发送失败: {e}")
             msg_id = None
         try:
-            data = await self._call_api("POST", "/api/v1/rag/query", {"question": question, "top_k": 10})
+            data = await self._call_api("POST", "/api/v1/rag/query", {"query": question, "days": 30, "top_k": 8})
             answer = html.escape(str(data.get("answer", "查询失败")), quote=False)
             sources = data.get("sources", [])
             lines = ["<b>🔍 RAG 查询结果</b>\n", answer]
             if sources:
-                source_names = [s["source"] for s in sources if s.get("source")]
+                source_names: List[str] = []
+                for s in sources:
+                    for sn in (s.get("source_names") or []):
+                        if sn:
+                            source_names.append(str(sn))
+                    if not s.get("source_names") and s.get("title"):
+                        source_names.append(str(s["title"])[:24])
                 if source_names:
-                    lines.append(f"\n来源: {html.escape(', '.join(dict.fromkeys(source_names)), quote=False)}")
+                    lines.append(f"\n来源: {html.escape(', '.join(dict.fromkeys(source_names))[:180], quote=False)}")
                 lines.append(f"Token: {data.get('tokens_used', 0)}")
             text = "\n".join(lines)
             markup = {
@@ -1416,17 +1483,19 @@ class TelegramPolling:
     async def _render_health_panel(self) -> tuple[str, dict]:
         data = await self._call_api("GET", "/api/v1/health/")
         detailed = await self._call_api("GET", "/api/v1/health/detailed")
+        item_stats = await self._call_api("GET", "/api/v1/items/stats")
         status = data.get("status", "unknown")
         redis_ok = data.get("redis_connected", False)
-        queues = data.get("queue_status", {})
+        pg_ok = data.get("postgres_connected", False)
+        pgv_ok = data.get("pgvector_enabled", False)
         uptime = data.get("uptime", 0)
         hours = int(uptime // 3600)
         minutes = int((uptime % 3600) // 60)
 
         lines = [
-            "🩺 <b>服务状态</b>",
-            f"状态: <code>{html.escape(str(status), quote=False)}</code> | Redis: {'✅' if redis_ok else '❌'}",
-            f"队列: 订阅 {queues.get('subscription_queue', 0)} · 通知 {queues.get('notification_queue', 0)}",
+            "🩺 <b>WenDao v2.0 服务状态</b>",
+            f"状态: <code>{html.escape(str(status), quote=False)}</code> | PG: {'✅' if pg_ok else '❌'} | pgvector: {'✅' if pgv_ok else '❌'} | Redis: {'✅' if redis_ok else '❌'}",
+            f"内容池: 活跃源 {item_stats.get('active_sources', 0)} · 未读 {item_stats.get('unread_total', 0)} · 已读 {item_stats.get('read_total', 0)}",
             f"运行时间: {hours}h{minutes}m",
         ]
         ai_usage = detailed.get("ai_usage") if isinstance(detailed, dict) else None
@@ -1500,17 +1569,17 @@ class TelegramPolling:
             name = check.get("feed_title") or feed_url
         body = {
             "name": name[:100],
-            "type": "rss",
-            "config": {"feed_url": feed_url, "rss_limit": limit},
-            "notification_method": "telegram",
-            "ai_style": "normal",
+            "provider": "rss",
+            "category": "news",
+            "fetch_config": {"feed_url": feed_url, "rss_limit": limit},
+            "enabled": True,
         }
-        data = await self._call_api("POST", "/api/v1/subscriptions/", body)
+        data = await self._call_api("POST", "/api/v1/sources", body)
         if "detail" in data:
             await self._send_text(chat_id, f"创建失败: {html.escape(str(data['detail'])[:150], quote=False)}")
             return
         sid = data.get("id", "")
-        await self._call_api("POST", f"/api/v1/subscriptions/{sid}/trigger")
+        await self._call_api("POST", f"/api/v1/sources/{sid}/fetch")
         await self._send_with_keyboard(
             chat_id,
             "✅ <b>RSS订阅已创建并触发首次抓取</b>\n\n"
@@ -1569,29 +1638,28 @@ class TelegramPolling:
                 {
                     "inline_keyboard": [
                         [
-                            {"text": "🗂️ 综合资讯池", "callback_data": "subb:digest_pool"},
                             {"text": "📰 新闻(知乎/语鲸)", "callback_data": "subb:news"},
-                        ],
-                        [
                             {"text": "📡 Folo 时间线", "callback_data": "subb:folo"},
-                            {"text": "🔗 通用 RSS", "callback_data": "subb:rss"},
                         ],
                         [
+                            {"text": "🔗 通用 RSS", "callback_data": "subb:rss"},
                             {"text": "⏰ 定时提醒", "callback_data": "subb:reminder"},
+                        ],
+                        [
                             {"text": "🌤️ 天气", "callback_data": "subb:weather"},
                             {"text": "📈 股票", "callback_data": "subb:stock"},
+                            {"text": "🛠️ 自定义", "callback_data": "subb:custom"},
                         ],
-                        [{"text": "🛠️ 自定义", "callback_data": "subb:custom"}],
                         [{"text": "❌ 取消创建", "callback_data": "subb:cancel"}],
                     ]
                 },
             )
 
         elif step == "ask_type":
-            type_map = {"1": "news", "2": "folo", "3": "weather", "4": "stock", "5": "reminder", "6": "custom", "7": "rss", "8": "digest_pool"}
+            type_map = {"1": "news", "2": "folo", "3": "weather", "4": "stock", "5": "reminder", "6": "custom", "7": "rss"}
             t = type_map.get(text.strip(), text.strip().lower())
-            if t not in ("news", "folo", "weather", "stock", "reminder", "custom", "rss", "digest_pool"):
-                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1adigest_pool / news / folo / weather / stock / reminder / custom / rss")
+            if t not in ("news", "folo", "weather", "stock", "reminder", "custom", "rss"):
+                await self._send_text(chat_id, "\u65e0\u6548\u7c7b\u578b\uff0c\u8bf7\u56de\u590d\uff1anews / folo / weather / stock / reminder / custom / rss")
                 return
             session["data"]["type"] = t
             if t == "reminder":
@@ -2001,7 +2069,24 @@ class TelegramPolling:
         if session["data"].get("rss_limit") is not None:
             body["config"]["rss_limit"] = session["data"]["rss_limit"]
         del self._subscribe_sessions[chat_id]
-        data = await self._call_api("POST", "/api/v1/subscriptions/", body)
+        raw_type = str(body.get("type") or "custom").lower()
+        raw_cfg = dict(body.get("config") or {})
+        if raw_type == "news" and raw_cfg.get("source") == "zhihu_hotlist":
+            provider = "zhihu"
+        elif raw_type == "lingowhale" or (raw_type == "news" and raw_cfg.get("source") == "lingowhale_daily"):
+            provider = "lingowhale"
+        elif raw_type in ("folo", "rss", "weather", "stock", "reminder"):
+            provider = raw_type
+        else:
+            provider = "custom"
+        source_payload: Dict[str, Any] = {
+            "name": body["name"],
+            "provider": provider,
+            "fetch_config": raw_cfg,
+            "fetch_cron": body.get("cron_expression"),
+            "enabled": True,
+        }
+        data = await self._call_api("POST", "/api/v1/sources", source_payload)
         if "detail" in data:
             await self._send_text(chat_id, f"\u521b\u5efa\u5931\u8d25: {data['detail']}")
         else:
@@ -2046,15 +2131,11 @@ class TelegramPolling:
         "st": "score_threshold",
         "mi": "max_items",
         "sl": "default_source_limit",
-        "ds": "dedup_seen",
         "es": "enable_scoring",
         "td": "topic_dedup",
         "en": "enable_enrichment",
         "ft": "extract_full_text",
-        "lwai": "lingowhale_use_ai",
         "lwft": "lingowhale_fetch_full_text",
-        "fmp": "folo_mark_passed_read",
-        "pool": "pool_id",
         "style": "ai_style",
         "cron": "cron_expression",
         "rl": "rss_limit",
@@ -2137,134 +2218,113 @@ class TelegramPolling:
     def _render_config_panel(self, sub: Dict[str, Any], banner: str = "") -> tuple[str, dict]:
         sub_id = sub.get("id", "")
         name = html.escape(str(sub.get("name", "未命名")), quote=False)
-        sub_type = str(sub.get("type", "custom"))
-        ai_style = str(sub.get("ai_style", "normal"))
-        cron = sub.get("cron_expression") or "未设置"
-        notify = str(sub.get("notification_method", "telegram"))
+        is_rule = sub.get("_v2_kind") == "rule"
         cfg = sub.get("config") or {}
-        track = classify_subscription_track(sub_type, cfg)
-        track_label = self._format_track_label(sub)
-        pool_id = get_subscription_pool_id(sub)
-        is_lingowhale = sub_type == "lingowhale" or (
-            sub_type == "news" and cfg.get("source") == "lingowhale_daily"
-        )
-
-        threshold = cfg.get("score_threshold")
-        enable_scoring = bool(cfg.get("enable_scoring", False)) or (threshold is not None)
-        max_items = cfg.get("max_items")
-        default_source_limit = cfg.get("default_source_limit")
-        dedup_seen = bool(cfg.get("dedup_seen", sub_type == "digest_pool"))
-        topic_dedup = bool(cfg.get("topic_dedup", False))
-        enable_enrichment = bool(cfg.get("enable_enrichment", False))
-        extract_full_text = bool(cfg.get("extract_full_text", False))
-        rubric = cfg.get("scoring_rubric")
+        cron = sub.get("cron_expression") or "未设置"
 
         lines: List[str] = []
         if banner:
             lines.append(f"{banner}\n")
-        lines.extend([
-            f"⚙️ <b>订阅配置：{name}</b>",
-            f"分类: <code>{html.escape(track_label, quote=False)}</code> | 风格: <code>{html.escape(ai_style, quote=False)}</code> | 通知: <code>{html.escape(notify, quote=False)}</code>",
-            f"定时 Cron: <code>{html.escape(str(cron), quote=False)}</code>",
-        ])
-        if sub_type == "digest_pool":
-            lines.append(f"• 资讯池标识 (<code>pool_id</code>): <code>{html.escape(str(cfg.get('pool_id') or 'default'), quote=False)}</code>（统一聚合池内图文源并跨源去重）")
-            lines.append(f"• 单源入选上限 (<code>default_source_limit</code>): <code>{default_source_limit if default_source_limit else '不限'}</code>")
-        elif track == SubscriptionTrack.MULTIMEDIA:
-            lines.append("• 赛道说明: <code>多媒体订阅（独立推送与转写，不并入综合资讯池）</code>")
-        elif track == SubscriptionTrack.POOL_SOURCE:
-            lines.append(f"• 资讯池归属: <code>{'已并入 ' + pool_id + '（仅由池主任务统一推送）' if pool_id else '独立推送（未入池）'}</code>")
 
+        if is_rule:
+            category = str(sub.get("category") or "news")
+            ai_style = str(sub.get("ai_style", "normal"))
+            notify = str(sub.get("notification_method", "telegram"))
+            threshold = cfg.get("score_threshold")
+            enable_scoring = bool(cfg.get("enable_scoring", False)) or (threshold is not None)
+            max_items = cfg.get("max_items")
+            default_source_limit = cfg.get("default_source_limit")
+            topic_dedup = bool(cfg.get("topic_dedup", False))
+            enable_enrichment = bool(cfg.get("enable_enrichment", False))
+            enrich_top_n = cfg.get("enrich_top_n")
+            rubric = cfg.get("scoring_rubric")
+            profile = cfg.get("profile") or "默认"
+
+            lines.extend([
+                f"⚙️ <b>推送规则配置：{name}</b>",
+                f"分类: <code>{html.escape(category, quote=False)}</code> | 风格: <code>{html.escape(ai_style, quote=False)}</code> | 通知: <code>{html.escape(notify, quote=False)}</code>",
+                f"定时 Cron: <code>{html.escape(str(cron), quote=False)}</code> | Profile: <code>{html.escape(str(profile), quote=False)}</code>",
+                "",
+                "<b>智能筛选、去重与富化：</b>",
+                f"• 评分阈值 (<code>score_threshold</code>): <code>{threshold if threshold is not None else '未开启'}</code>",
+                f"• Pass-1 评分 (<code>enable_scoring</code>): <code>{'开启' if enable_scoring else '关闭'}</code>",
+                f"• 最大条数 (<code>max_items</code>): <code>{max_items if max_items else '不限'}</code>",
+                f"• 单源上限 (<code>default_source_limit</code>): <code>{default_source_limit if default_source_limit else '不限'}</code>",
+                f"• 主题去重 (<code>topic_dedup</code>): <code>{'开启' if topic_dedup else '关闭'}</code>",
+                f"• 块级富化 (<code>enable_enrichment</code>): <code>{'开启' if enable_enrichment else '关闭'}</code> (Top {enrich_top_n or 0})",
+            ])
+            if rubric:
+                rubric_str = str(rubric).strip()
+                preview = rubric_str[:600] + ("…" if len(rubric_str) > 600 else "")
+                lines.append("\n<b>📝 当前自定义评分标准：</b>")
+                lines.append(f"<blockquote>{html.escape(preview, quote=False)}</blockquote>")
+            else:
+                lines.append("• 评分标准 (<code>scoring_rubric</code>): <code>默认（内置 Profile 标准）</code>")
+
+            lines.append("\n点击下方按钮即可修改 👇")
+            rows: List[List[dict]] = [
+                [
+                    {"text": f"🎯 评分阈值 ({threshold if threshold is not None else '关'})", "callback_data": f"cfgf:{sub_id}:st"},
+                    {"text": f"📊 最大条数 ({max_items or '不限'})", "callback_data": f"cfgf:{sub_id}:mi"},
+                ],
+                [
+                    {"text": f"📊 单源上限 ({default_source_limit or '不限'})", "callback_data": f"cfgf:{sub_id}:sl"},
+                    {"text": f"🧩 主题去重: {'开' if topic_dedup else '关'}", "callback_data": f"cfgt:{sub_id}:td"},
+                ],
+                [
+                    {"text": f"🤖 Pass-1评分: {'开' if bool(cfg.get('enable_scoring')) else '关'}", "callback_data": f"cfgt:{sub_id}:es"},
+                    {"text": f"✨ 深度富化: {'开' if enable_enrichment else '关'}", "callback_data": f"cfgt:{sub_id}:en"},
+                ],
+                [
+                    {"text": f"🎨 AI 风格 ({ai_style})", "callback_data": f"cfgf:{sub_id}:style"},
+                    {"text": "⏰ 定时 Cron", "callback_data": f"cfgf:{sub_id}:cron"},
+                ],
+                [
+                    {"text": "📝 评分标准" + ("(已设)" if rubric else ""), "callback_data": f"cfgf:{sub_id}:rb"},
+                ],
+                [{"text": "✅ 完成", "callback_data": "cfgx:"}],
+            ]
+            return "\n".join(lines), {"inline_keyboard": rows}
+
+        # Source panel: fetch parameters only (URL dedup is automatic in v2.0; scoring/enrichment live on DigestRule)
+        provider = str(sub.get("provider") or sub.get("type") or "custom")
+        category = str(sub.get("category") or "news")
         lines.extend([
-            "",
-            "<b>智能筛选、去重与富化：</b>",
-            f"• 评分阈值 (<code>score_threshold</code>): <code>{threshold if threshold is not None else '未开启'}</code>",
-            f"• Pass-1 评分 (<code>enable_scoring</code>): <code>{'开启' if enable_scoring else '关闭'}</code>",
-            f"• 最大条数 (<code>max_items</code>): <code>{max_items if max_items else '默认'}</code>",
-            f"• 持久去重 (<code>dedup_seen</code>): <code>{'开启' if dedup_seen else '关闭'}</code>",
-            f"• 主题去重 (<code>topic_dedup</code>): <code>{'开启' if topic_dedup else '关闭'}</code>",
-            f"• 块级富化 (<code>enable_enrichment</code>): <code>{'开启' if enable_enrichment else '关闭'}</code>",
+            f"⚙️ <b>信息源抓取配置：{name}</b>",
+            f"采集器: <code>{html.escape(provider, quote=False)}</code> | 分类: <code>{html.escape(category, quote=False)}</code>",
+            f"抓取 Cron: <code>{html.escape(str(cron), quote=False)}</code>",
+            "<i>注：URL 去重由 v2.0 自动强制执行；评分/主题去重/富化请在对应「推送规则」中配置。</i>",
         ])
-        if sub_type == "rss":
-            lines.append(f"• 全文抽取 (<code>extract_full_text</code>): <code>{'开启' if extract_full_text else '关闭'}</code>")
-        if is_lingowhale:
-            lw_ft = bool(cfg.get("lingowhale_fetch_full_text", True))
-            lines.append(f"• 语鲸抓全文 (<code>lingowhale_fetch_full_text</code>): <code>{'开启' if lw_ft else '关闭'}</code>")
-        if sub_type == "folo":
-            fmp = bool(cfg.get("folo_mark_passed_read", True))
-            lines.append(f"• 未入选也标已读 (<code>folo_mark_passed_read</code>): <code>{'开启' if fmp else '关闭'}</code>")
-        if rubric:
-            rubric_str = str(rubric).strip()
-            preview = rubric_str[:600] + ("…" if len(rubric_str) > 600 else "")
-            lines.append("\n<b>📝 当前自定义评分标准：</b>")
-            lines.append(f"<blockquote>{html.escape(preview, quote=False)}</blockquote>")
+
+        if cfg:
+            lines.append("\n<b>当前抓取参数 (fetch_config)：</b>")
+            for k, v in list(cfg.items())[:12]:
+                lines.append(
+                    f"• <code>{html.escape(str(k), quote=False)}</code>: <code>{html.escape(self._mask_sensitive_value(k, v), quote=False)}</code>"
+                )
         else:
-            lines.append("• 评分标准 (<code>scoring_rubric</code>): <code>默认（内置 Profile 标准）</code>")
-
-        shown_keys = {
-            "score_threshold", "enable_scoring", "max_items", "dedup_seen",
-            "topic_dedup", "enable_enrichment", "extract_full_text", "scoring_rubric",
-            "lingowhale_fetch_full_text", "folo_mark_passed_read",
-        }
-        extra_lines = []
-        for k, v in cfg.items():
-            if k in shown_keys:
-                continue
-            extra_lines.append(
-                f"• <code>{html.escape(str(k), quote=False)}</code>: <code>{html.escape(self._mask_sensitive_value(k, v), quote=False)}</code>"
-            )
-        if extra_lines:
-            lines.append("\n<b>数据源配置 (config)：</b>")
-            lines.extend(extra_lines[:10])
+            lines.append("\n<i>当前无额外抓取参数。</i>")
 
         lines.append("\n点击下方按钮即可修改 👇")
+        rows = [[{"text": "⏰ 抓取 Cron", "callback_data": f"cfgf:{sub_id}:cron"}]]
+        if provider == "rss":
+            extract_full_text = bool(cfg.get("extract_full_text", False))
+            rows.append([
+                {"text": f"📥 RSS条数 ({cfg.get('rss_limit') or settings.RSS_DEFAULT_LIMIT})", "callback_data": f"cfgf:{sub_id}:rl"},
+                {"text": f"📰 全文抽取: {'开' if extract_full_text else '关'}", "callback_data": f"cfgt:{sub_id}:ft"},
+            ])
+        elif provider == "folo":
+            rows.append([
+                {"text": f"📥 Folo条数 ({cfg.get('folo_limit') or 10})", "callback_data": f"cfgf:{sub_id}:fl"},
+            ])
+        elif provider == "lingowhale":
+            lw_ft = bool(cfg.get("lingowhale_fetch_full_text", False))
+            rows.append([
+                {"text": f"📰 语鲸抓全文: {'开' if lw_ft else '关'}", "callback_data": f"cfgt:{sub_id}:lwft"},
+            ])
 
-        rows: List[List[dict]] = [
-            [
-                {"text": f"🎯 评分阈值 ({threshold if threshold is not None else '关'})", "callback_data": f"cfgf:{sub_id}:st"},
-                {"text": f"📊 最大条数 ({max_items or '默认'})", "callback_data": f"cfgf:{sub_id}:mi"},
-            ],
-            [
-                {"text": f"🔁 持久去重: {'开' if dedup_seen else '关'}", "callback_data": f"cfgt:{sub_id}:ds"},
-                {"text": f"🧩 主题去重: {'开' if topic_dedup else '关'}", "callback_data": f"cfgt:{sub_id}:td"},
-            ],
-            [
-                {"text": f"🤖 仅评分: {'开' if bool(cfg.get('enable_scoring')) else '关'}", "callback_data": f"cfgt:{sub_id}:es"},
-                {"text": f"✨ 深度富化: {'开' if enable_enrichment else '关'}", "callback_data": f"cfgt:{sub_id}:en"},
-            ],
-            [
-                {"text": f"🎨 AI 风格 ({ai_style})", "callback_data": f"cfgf:{sub_id}:style"},
-                {"text": "⏰ 定时 Cron", "callback_data": f"cfgf:{sub_id}:cron"},
-            ],
-        ]
-
-        row4: List[dict] = []
-        if sub_type == "digest_pool":
-            row4.append({"text": f"📊 单源上限 ({default_source_limit or '不限'})", "callback_data": f"cfgf:{sub_id}:sl"})
-        elif sub_type == "rss":
-            row4.append({"text": f"📥 RSS条数 ({cfg.get('rss_limit') or settings.RSS_DEFAULT_LIMIT})", "callback_data": f"cfgf:{sub_id}:rl"})
-            row4.append({"text": f"📰 全文抽取: {'开' if extract_full_text else '关'}", "callback_data": f"cfgt:{sub_id}:ft"})
-        elif sub_type == "folo":
-            fmp = bool(cfg.get("folo_mark_passed_read", True))
-            row4.append({"text": f"📥 Folo条数 ({cfg.get('folo_limit') or '默认'})", "callback_data": f"cfgf:{sub_id}:fl"})
-            row4.append({"text": f"✅ 未入选标已读: {'开' if fmp else '关'}", "callback_data": f"cfgt:{sub_id}:fmp"})
-        elif is_lingowhale:
-            lw_ai = bool(cfg.get("lingowhale_use_ai", True))
-            lw_ft = bool(cfg.get("lingowhale_fetch_full_text", True))
-            row4.append({"text": f"🧠 语鲸AI摘要: {'开' if lw_ai else '关'}", "callback_data": f"cfgt:{sub_id}:lwai"})
-            row4.append({"text": f"📰 语鲸抓全文: {'开' if lw_ft else '关'}", "callback_data": f"cfgt:{sub_id}:lwft"})
-        if track == SubscriptionTrack.POOL_SOURCE:
-            row4.append({"text": f"🗂️ 资讯池: {'已入池' if pool_id else '独立'}", "callback_data": f"cfgt:{sub_id}:pool"})
-        if row4:
-            rows.append(row4)
-
-        rows.append([
-            {"text": "📝 评分标准" + ("(已设)" if rubric else ""), "callback_data": f"cfgf:{sub_id}:rb"},
-            {"text": "🔧 高级键值(key=val)", "callback_data": f"cfgf:{sub_id}:kv"},
-        ])
-        rows.append([
-            {"text": "✅ 完成", "callback_data": "cfgx:"},
-        ])
+        rows.append([{"text": "🔧 高级键值(key=val)", "callback_data": f"cfgf:{sub_id}:kv"}])
+        rows.append([{"text": "✅ 完成", "callback_data": "cfgx:"}])
         return "\n".join(lines), {"inline_keyboard": rows}
 
     async def _resolve_sub_by_id_or_prefix(self, token: str) -> Optional[Dict[str, Any]]:
@@ -2287,32 +2347,33 @@ class TelegramPolling:
             await self._send_with_keyboard(chat_id, text, markup)
             return
 
-        data = await self._call_api("GET", "/api/v1/subscriptions/?page=1&page_size=50")
-        items = data.get("items", [])
+        rules = await self._fetch_all_rules()
+        sources = await self._fetch_all_subscriptions()
+        items = rules + sources
         if not items:
-            await self._send_text(chat_id, "暂无订阅，先使用 /subscribe 或 /addrss 创建订阅。")
+            await self._send_text(chat_id, "暂无推送规则或信息源，先使用 /subscribe 或 /addrss 创建。")
             return
 
         rows: List[List[dict]] = []
         for sub in items[:25]:
             sid = sub.get("id", "")
             sname = str(sub.get("name", "未命名"))[:22]
-            stype = self._format_track_label(sub)
-            rows.append([{"text": f"⚙️ {sname} [{stype}]", "callback_data": f"cfgs:{sid}"}])
+            badge = f"推送规则·{sub.get('category', '')}" if sub.get("_v2_kind") == "rule" else self._format_track_label(sub)
+            rows.append([{"text": f"⚙️ {sname} [{badge}]", "callback_data": f"cfgs:{sid}"}])
         rows.append([{"text": "❌ 取消", "callback_data": "cfgx:"}])
 
         await self._send_with_keyboard(
             chat_id,
-            "⚙️ <b>修改订阅配置</b>\n\n请选择要配置的订阅：",
+            "⚙️ <b>修改推送规则 / 信息源配置</b>\n\n评分标准、阈值、富化请在「推送规则」中修改：",
             {"inline_keyboard": rows},
         )
 
     async def _handle_cfg_select_sub(self, cq_id: str, chat_id: int, message_id: int, sub_id: str = ""):
         self._config_sessions.pop(chat_id, None)
         await self._answer_callback(cq_id)
-        sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
-        if not sub or "id" not in sub:
-            await self._edit_message(chat_id, message_id, "❌ 订阅不存在或已被删除。")
+        sub = await self._fetch_entity_by_id(sub_id)
+        if not sub:
+            await self._edit_message(chat_id, message_id, "❌ 规则或信息源不存在。")
             return
         text, markup = self._render_config_panel(sub)
         await self._edit_with_keyboard(chat_id, message_id, text, markup)
@@ -2321,9 +2382,9 @@ class TelegramPolling:
         """从推送消息底部点击「⚙️ 配置」时，发送独立配置面板消息（不覆盖原推送正文）。"""
         self._config_sessions.pop(chat_id, None)
         await self._answer_callback(cq_id)
-        sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
-        if not sub or "id" not in sub:
-            await self._send_text(chat_id, "❌ 订阅不存在或已被删除。")
+        sub = await self._fetch_entity_by_id(sub_id)
+        if not sub:
+            await self._send_text(chat_id, "❌ 规则或信息源不存在。")
             return
         text, markup = self._render_config_panel(sub)
         await self._send_with_keyboard(chat_id, text, markup)
@@ -2336,57 +2397,66 @@ class TelegramPolling:
         config_updates: Optional[Dict[str, Any]] = None,
         config_deletes: Optional[List[str]] = None,
     ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
-        sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
-        if not sub or "id" not in sub:
-            return None, "订阅不存在"
+        sub = await self._fetch_entity_by_id(sub_id)
+        if not sub:
+            return None, "规则或信息源不存在"
 
-        body: Dict[str, Any] = {}
-        if top_updates:
-            body.update(top_updates)
+        if sub.get("_v2_kind") == "rule":
+            rule_fields = {
+                "cron_expression", "ai_style", "profile", "enable_scoring",
+                "score_threshold", "max_items", "default_source_limit",
+                "topic_dedup", "enable_enrichment", "enrich_top_n",
+                "scoring_rubric", "enabled", "name",
+            }
+            body: Dict[str, Any] = {}
+            for k, v in (top_updates or {}).items():
+                if k == "status":
+                    body["enabled"] = v != "paused"
+                elif k in rule_fields:
+                    body[k] = v
+            for k in (config_deletes or []):
+                if k in rule_fields:
+                    body[k] = None
+            for k, v in (config_updates or {}).items():
+                if k in rule_fields:
+                    body[k] = v
+            updated = await self._call_api("PUT", f"/api/v1/digests/rules/{sub_id}", body)
+            if not updated or "detail" in updated:
+                return None, str((updated or {}).get("detail", "更新推送规则失败"))
+            return self._adapt_rule_for_bot(updated), None
+
+        body = {}
+        for k, v in (top_updates or {}).items():
+            if k == "cron_expression":
+                body["fetch_cron"] = v
+            elif k == "status":
+                body["enabled"] = v != "paused"
+            elif k == "name":
+                body["name"] = v
         if config_updates or config_deletes:
             cfg = dict(sub.get("config") or {})
             for k in (config_deletes or []):
                 cfg.pop(k, None)
             if config_updates:
                 cfg.update(config_updates)
-            body["config"] = cfg
+            body["fetch_config"] = cfg
 
-        updated = await self._call_api("PUT", f"/api/v1/subscriptions/{sub_id}", body)
+        updated = await self._call_api("PUT", f"/api/v1/sources/{sub_id}", body)
         if not updated or "detail" in updated:
-            return None, str((updated or {}).get("detail", "更新失败"))
-        return updated, None
+            return None, str((updated or {}).get("detail", "更新信息源失败"))
+        return self._adapt_source_for_bot(updated), None
 
     async def _handle_cfg_toggle(self, cq_id: str, chat_id: int, message_id: int, sub_id: str = "", short_field: str = ""):
         field = self._CFG_SHORT_TO_FIELD.get(short_field)
         if not field:
             await self._answer_callback(cq_id, "未知开关")
             return
-        sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
-        if not sub or "id" not in sub:
-            await self._answer_callback(cq_id, "订阅不存在")
+        sub = await self._fetch_entity_by_id(sub_id)
+        if not sub:
+            await self._answer_callback(cq_id, "规则或信息源不存在")
             return
         cfg = sub.get("config") or {}
-        if short_field == "pool":
-            if get_subscription_pool_id(sub):
-                updated, err = await self._apply_config_update(sub_id, config_deletes=["pool_id"])
-                banner = "✅ 已改为独立推送（移出综合资讯池）"
-                cb_msg = "已设为独立推送"
-            else:
-                updated, err = await self._apply_config_update(
-                    sub_id, config_updates={"pool_id": "default"}, config_deletes=["pool_role"]
-                )
-                banner = "✅ 已并入综合资讯池 (<code>default</code>)"
-                cb_msg = "已加入综合资讯池"
-            if err:
-                await self._answer_callback(cq_id, f"更新失败: {err[:40]}")
-                return
-            await self._answer_callback(cq_id, cb_msg)
-            text, markup = self._render_config_panel(updated, banner=banner)
-            await self._edit_with_keyboard(chat_id, message_id, text, markup)
-            return
-
-        default_val = field in ("lingowhale_use_ai", "lingowhale_fetch_full_text", "folo_mark_passed_read")
-        new_val = not bool(cfg.get(field, default_val))
+        new_val = not bool(cfg.get(field, False))
         updated, err = await self._apply_config_update(sub_id, config_updates={field: new_val})
         if err:
             await self._answer_callback(cq_id, f"更新失败: {err[:40]}")
@@ -2431,7 +2501,7 @@ class TelegramPolling:
 
         if short_field == "rb":
             self._config_sessions[chat_id] = {"sub_id": sub_id, "field": field, "message_id": message_id}
-            sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
+            sub = await self._fetch_entity_by_id(sub_id)
             cur_rubric = ((sub or {}).get("config") or {}).get("scoring_rubric")
             if cur_rubric:
                 cur_block = (
@@ -2622,54 +2692,69 @@ class TelegramPolling:
     async def _handle_sub_action(self, cq_id: str, chat_id: int, message_id: int, op: str = "", sub_id: str = ""):
         if op == "st":
             await self._answer_callback(cq_id)
-            sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
-            if not sub or "id" not in sub:
-                await self._edit_message(chat_id, message_id, "❌ 订阅不存在或已被删除。")
+            sub = await self._fetch_entity_by_id(sub_id)
+            if not sub:
+                await self._edit_message(chat_id, message_id, "❌ 规则或信息源不存在。")
                 return
             text, markup = await self._render_sub_card(sub)
             await self._edit_with_keyboard(chat_id, message_id, text, markup)
             return
 
         if op == "tr":
-            res = await self._call_api("POST", f"/api/v1/subscriptions/{sub_id}/trigger")
-            msg = res.get("message") or res.get("detail", "触发失败")
+            ent = await self._fetch_entity_by_id(sub_id)
+            if ent and ent.get("_v2_kind") == "rule":
+                res = await self._call_api("POST", f"/api/v1/digests/rules/{sub_id}/trigger", {"fetch_first": True})
+                msg = f"推送完成（{len(res.get('item_ids') or [])}条）" if "id" in res else res.get("detail", "触发失败")
+            else:
+                res = await self._call_api("POST", f"/api/v1/sources/{sub_id}/fetch")
+                msg = f"抓回 {res.get('fetched', 0)} / 新增 {res.get('inserted', 0)}" if "fetched" in res else res.get("detail", "抓取失败")
             await self._answer_callback(cq_id, f"⚡ {str(msg)[:45]}")
-            sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
-            if sub and "id" in sub:
+            sub = await self._fetch_entity_by_id(sub_id)
+            if sub:
                 text, markup = await self._render_sub_card(sub, banner=f"⚡ 已触发：{html.escape(str(msg), quote=False)}")
                 await self._edit_with_keyboard(chat_id, message_id, text, markup)
             return
 
         if op == "rt":
-            res = await self._call_api("POST", f"/api/v1/subscriptions/{sub_id}/retry")
-            msg = res.get("message") or res.get("detail", "重试失败")
+            ent = await self._fetch_entity_by_id(sub_id)
+            if ent and ent.get("_v2_kind") == "rule":
+                res = await self._call_api("POST", f"/api/v1/digests/rules/{sub_id}/trigger", {"fetch_first": True})
+                msg = f"重跑完成（{len(res.get('item_ids') or [])}条）" if "id" in res else res.get("detail", "重试失败")
+            else:
+                res = await self._call_api("POST", f"/api/v1/sources/{sub_id}/fetch")
+                msg = f"重抓 {res.get('fetched', 0)} / 新增 {res.get('inserted', 0)}" if "fetched" in res else res.get("detail", "重试失败")
             await self._answer_callback(cq_id, f"🔄 {str(msg)[:45]}")
-            sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
-            if sub and "id" in sub:
-                text, markup = await self._render_sub_card(sub, banner=f"🔄 已加入重试：{html.escape(str(msg), quote=False)}")
+            sub = await self._fetch_entity_by_id(sub_id)
+            if sub:
+                text, markup = await self._render_sub_card(sub, banner=f"🔄 已重试：{html.escape(str(msg), quote=False)}")
                 await self._edit_with_keyboard(chat_id, message_id, text, markup)
             return
 
         if op == "del":
             await self._answer_callback(cq_id)
-            sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
-            if not sub or "id" not in sub:
-                await self._edit_message(chat_id, message_id, "❌ 订阅不存在。")
+            sub = await self._fetch_entity_by_id(sub_id)
+            if not sub:
+                await self._edit_message(chat_id, message_id, "❌ 规则或信息源不存在。")
                 return
             await self._send_delete_confirm(chat_id, sub, edit_message_id=message_id)
             return
 
         if op == "tog":
-            sub = await self._call_api("GET", f"/api/v1/subscriptions/{sub_id}")
-            if not sub or "id" not in sub:
-                await self._answer_callback(cq_id, "订阅不存在")
+            sub = await self._fetch_entity_by_id(sub_id)
+            if not sub:
+                await self._answer_callback(cq_id, "不存在")
                 return
-            new_status = "active" if sub.get("status") == "paused" else "paused"
-            updated = await self._call_api("PUT", f"/api/v1/subscriptions/{sub_id}", {"status": new_status})
-            if not updated or "detail" in updated:
+            new_enabled = sub.get("status") == "paused"
+            if sub.get("_v2_kind") == "rule":
+                updated_raw = await self._call_api("PUT", f"/api/v1/digests/rules/{sub_id}", {"enabled": new_enabled})
+                updated = self._adapt_rule_for_bot(updated_raw) if updated_raw and "id" in updated_raw else None
+            else:
+                updated_raw = await self._call_api("PUT", f"/api/v1/sources/{sub_id}", {"enabled": new_enabled})
+                updated = self._adapt_source_for_bot(updated_raw) if updated_raw and "id" in updated_raw else None
+            if not updated:
                 await self._answer_callback(cq_id, "切换状态失败")
                 return
-            label = "已暂停（已移出 Cron）" if new_status == "paused" else "已恢复活跃"
+            label = "已恢复活跃" if new_enabled else "已暂停"
             await self._answer_callback(cq_id, label)
             text, markup = await self._render_sub_card(updated, banner=f"✅ {label}")
             await self._edit_with_keyboard(chat_id, message_id, text, markup)
@@ -2686,13 +2771,13 @@ class TelegramPolling:
             targets = [s for s in subs if s.get("status") not in ("paused", "cancelled")]
             ok_cnt = 0
             for s in targets:
-                res = await self._call_api("POST", f"/api/v1/subscriptions/{s['id']}/trigger")
+                res = await self._call_api("POST", f"/api/v1/sources/{s['id']}/fetch")
                 if res and "detail" not in res:
                     ok_cnt += 1
-            await self._answer_callback(cq_id, f"已触发 {ok_cnt}/{len(targets)} 个订阅")
+            await self._answer_callback(cq_id, f"已抓取 {ok_cnt}/{len(targets)} 个信息源")
             await self._edit_with_keyboard(
                 chat_id, message_id,
-                f"⚡ 已一键触发 <b>{ok_cnt}/{len(targets)}</b> 个活跃订阅，请稍候接收推送。",
+                f"⚡ 已一键抓取 <b>{ok_cnt}/{len(targets)}</b> 个活跃信息源。",
                 {"inline_keyboard": [[{"text": "📚 返回列表", "callback_data": "listp:1"}, {"text": "🏠 主菜单", "callback_data": "nav:menu"}]]},
             )
             return
@@ -2702,13 +2787,13 @@ class TelegramPolling:
             failed = [s for s in subs if s.get("status") in ("failed", "retrying", "cancelled")]
             ok_cnt = 0
             for s in failed:
-                res = await self._call_api("POST", f"/api/v1/subscriptions/{s['id']}/retry")
+                res = await self._call_api("POST", f"/api/v1/sources/{s['id']}/fetch")
                 if res and "detail" not in res:
                     ok_cnt += 1
-            await self._answer_callback(cq_id, f"已重试 {ok_cnt}/{len(failed)} 个异常订阅")
+            await self._answer_callback(cq_id, f"已重试 {ok_cnt}/{len(failed)} 个异常源")
             await self._edit_with_keyboard(
                 chat_id, message_id,
-                f"🔄 已一键重试 <b>{ok_cnt}/{len(failed)}</b> 个异常订阅。",
+                f"🔄 已一键重抓 <b>{ok_cnt}/{len(failed)}</b> 个异常信息源。",
                 {"inline_keyboard": [[{"text": "📚 返回列表", "callback_data": "listp:1"}, {"text": "🏠 主菜单", "callback_data": "nav:menu"}]]},
             )
             return
@@ -2756,8 +2841,11 @@ class TelegramPolling:
                 extra_row=[{"text": "⚡ 一键触发全部活跃订阅", "callback_data": "act:trall:"}],
             )
         elif target == "config":
+            rules = await self._fetch_all_rules()
+            sources = await self._fetch_all_subscriptions()
             await self._send_picker_for_op(
-                chat_id, "cfg", "⚙️ <b>修改订阅配置</b>\n\n请选择要配置的订阅：",
+                chat_id, "cfg", "⚙️ <b>修改推送规则 / 信息源配置</b>\n\n评分与富化请在「推送规则」中修改：",
+                rules + sources,
                 edit_message_id=message_id,
             )
         elif target == "retry":
@@ -2791,7 +2879,7 @@ class TelegramPolling:
             await self._render_presets_picker(chat_id, edit_message_id=message_id)
 
     async def _render_presets_picker(self, chat_id: int, *, edit_message_id: Optional[int] = None):
-        data = await self._call_api("GET", "/api/v1/subscriptions/presets?limit=10")
+        data = await self._call_api("GET", "/api/v1/sources/presets")
         items = (data or {}).get("items") or []
         if not items:
             msg = "当前没有可用的预设模板。"
@@ -2801,13 +2889,13 @@ class TelegramPolling:
                 await self._send_text(chat_id, msg)
             return
 
-        lines = ["✨ <b>精选订阅预设</b>\n\n点击任意预设即可一键创建（已预配评分阈值与推荐 Cron）：\n"]
+        lines = ["✨ <b>精选信息源预设</b>\n\n点击任意预设即可一键创建：\n"]
         rows: List[List[dict]] = []
         for p in items[:10]:
             pid = str(p.get("id", ""))
             pname = str(p.get("name", pid))
             pdesc = str(p.get("description", ""))
-            pcron = (p.get("subscription") or {}).get("cron_expression") or "手动触发"
+            pcron = p.get("fetch_cron") or "手动触发"
             lines.append(
                 f"• <b>{html.escape(pname, quote=False)}</b> — {html.escape(pdesc, quote=False)} (⏰ {html.escape(str(pcron), quote=False)})"
             )
@@ -2829,7 +2917,7 @@ class TelegramPolling:
             await self._answer_callback(cq_id, "无效预设")
             return
         await self._answer_callback(cq_id, "正在从预设创建...")
-        created = await self._call_api("POST", "/api/v1/subscriptions/from-preset", {"preset_id": preset_id})
+        created = await self._call_api("POST", "/api/v1/sources/from-preset", {"preset_id": preset_id})
         if not created or "detail" in created or not created.get("id"):
             err = str((created or {}).get("detail", "创建失败"))[:120]
             await self._edit_message(chat_id, message_id, f"❌ 从预设创建失败：{html.escape(err, quote=False)}")
@@ -2837,8 +2925,8 @@ class TelegramPolling:
 
         sid = created["id"]
         sname = html.escape(str(created.get("name", preset_id)), quote=False)
-        stype = html.escape(str(created.get("type", "")), quote=False)
-        cron = html.escape(str(created.get("cron_expression") or "无"), quote=False)
+        stype = html.escape(str(created.get("provider", "")), quote=False)
+        cron = html.escape(str(created.get("fetch_cron") or "无"), quote=False)
         text = (
             f"✅ <b>已从预设创建订阅</b>\n\n"
             f"名称: <b>{sname}</b>\n"

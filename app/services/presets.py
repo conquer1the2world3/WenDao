@@ -1,7 +1,4 @@
-"""Curated subscription presets and multilingual CN/EN tag alias matcher.
-
-Adapted from Horizon's src/setup/presets.py and src/setup/tag_aliases.py.
-"""
+"""Curated v2.0 Source presets and multilingual CN/EN tag alias matcher."""
 
 from __future__ import annotations
 
@@ -41,186 +38,100 @@ def _build_presets() -> List[Dict[str, Any]]:
         {
             "id": "zhihu-hot",
             "name": "知乎热榜精选",
+            "provider": "zhihu",
             "category": "news",
-            "description": "每日知乎全站热榜，开启 Pass-1 评分过滤水帖并持久去重",
+            "description": "每日知乎全站热榜抓取入池",
             "tags": ["zhihu", "知乎", "热榜", "新闻", "中文", "热点"],
-            "subscription": {
-                "name": "知乎热榜精选",
-                "type": "news",
-                "ai_style": "normal",
-                "notification_method": "telegram",
-                "cron_expression": "0 9,18 * * *",
-                "config": {
-                    "source": "zhihu_hotlist",
-                    "profile": "zhihu",
-                    "score_threshold": 6.0,
-                    "max_items": 8,
-                    "dedup_seen": True,
-                },
-            },
+            "fetch_config": {},
+            "fetch_cron": "50 7 * * *",
         },
         {
             "id": "lingowhale-daily",
             "name": "语鲸每日日报",
+            "provider": "lingowhale",
             "category": "news",
-            "description": "语鲸多频道每日聚合日报，支持深度富化与历史脉络追踪",
+            "description": "语鲸多频道每日聚合日报，支持详情展开与原文抓取",
             "tags": ["lingowhale", "语鲸", "日报", "聚合", "新闻", "ai", "科技"],
-            "subscription": {
-                "name": "语鲸每日日报",
-                "type": "news",
-                "ai_style": "detailed",
-                "notification_method": "telegram",
-                "cron_expression": "30 8 * * *",
-                "config": {
-                    "source": "lingowhale_daily",
-                    "profile": "lingowhale",
-                    "lingowhale_limit": 1,
-                    "include_detail": True,
-                    "lingowhale_use_ai": True,
-                    "dedup_seen": True,
-                },
+            "fetch_config": {
+                "lingowhale_limit": 1,
+                "include_detail": True,
+                "lingowhale_fetch_full_text": True,
             },
+            "fetch_cron": "50 7 * * *",
         },
         {
             "id": "hackernews-top",
             "name": "Hacker News 精选",
-            "category": "tech",
-            "description": "硅谷科技与开源前沿（HN Frontpage RSS），评分过滤 + 主题去重 + 全文抽取",
+            "provider": "rss",
+            "category": "news",
+            "description": "硅谷科技与开源前沿（HN Frontpage RSS），支持全文抽取",
             "tags": ["hn", "hackernews", "ai", "tech", "dev", "opensource", "硅谷", "开源", "科技"],
-            "subscription": {
-                "name": "Hacker News 精选",
-                "type": "rss",
-                "ai_style": "concise",
-                "notification_method": "telegram",
-                "cron_expression": "0 9 * * *",
-                "config": {
-                    "feed_url": "https://hnrss.org/frontpage",
-                    "rss_limit": 15,
-                    "profile": "rss-tech",
-                    "score_threshold": 6.5,
-                    "max_items": 8,
-                    "topic_dedup": True,
-                    "enable_enrichment": True,
-                    "extract_full_text": True,
-                },
+            "fetch_config": {
+                "feed_url": "https://hnrss.org/frontpage",
+                "rss_limit": 15,
+                "extract_full_text": True,
             },
+            "fetch_cron": "0 */2 * * *",
         },
         {
             "id": "v2ex-hot",
             "name": "V2EX 热门技术讨论",
-            "category": "community",
-            "description": "通过自建 RSSHub 订阅 V2EX 热门技术贴，AI 过滤灌水帖",
+            "provider": "rss",
+            "category": "news",
+            "description": "通过 RSSHub 抓取 V2EX 热门技术讨论",
             "tags": ["v2ex", "dev", "tech", "编程", "中文", "社区", "开发"],
-            "subscription": {
-                "name": "V2EX 热门技术",
-                "type": "rss",
-                "ai_style": "concise",
-                "notification_method": "telegram",
-                "cron_expression": "0 10,20 * * *",
-                "config": {
-                    "rsshub_route": "v2ex/topics/hot",
-                    "feed_url": f"{rsshub}/v2ex/topics/hot",
-                    "rss_limit": 12,
-                    "profile": "rss-tech",
-                    "score_threshold": 6.0,
-                    "max_items": 8,
-                },
+            "fetch_config": {
+                "rsshub_route": "v2ex/topics/hot",
+                "feed_url": f"{rsshub}/v2ex/topics/hot",
+                "rss_limit": 12,
+                "extract_full_text": True,
             },
+            "fetch_cron": "50 7 * * *",
         },
         {
             "id": "ai-arxiv-daily",
             "name": "AI 前沿论文 (arXiv cs.AI)",
-            "category": "ai",
-            "description": "arXiv 人工智能每日最新论文，高阈值精选 + 块级技术价值解读",
+            "provider": "rss",
+            "category": "article",
+            "description": "arXiv 人工智能每日最新论文 RSS",
             "tags": ["ai", "llm", "大模型", "论文", "人工智能", "agent", "tech"],
-            "subscription": {
-                "name": "AI 前沿论文",
-                "type": "rss",
-                "ai_style": "detailed",
-                "notification_method": "telegram",
-                "cron_expression": "0 10 * * 1-5",
-                "config": {
-                    "feed_url": "https://rss.arxiv.org/rss/cs.AI",
-                    "rss_limit": 20,
-                    "profile": "rss-tech",
-                    "score_threshold": 6.8,
-                    "max_items": 6,
-                    "topic_dedup": True,
-                    "enable_enrichment": True,
-                },
+            "fetch_config": {
+                "feed_url": "https://rss.arxiv.org/rss/cs.AI",
+                "rss_limit": 20,
             },
+            "fetch_cron": "0 9 * * 1-5",
         },
         {
             "id": "folo-deep-read",
             "name": "Folo 深度长文精选",
-            "category": "reading",
-            "description": "Folo 文章视图未读精选，结合头-中-尾采样与深度富化",
+            "provider": "folo",
+            "category": "article",
+            "description": "Folo 文章视图未读抓取，归入深度文章分类",
             "tags": ["folo", "blog", "文章", "长文", "阅读", "深度", "tech"],
-            "subscription": {
-                "name": "Folo 深度长文精选",
-                "type": "folo",
-                "ai_style": "detailed",
-                "notification_method": "telegram",
-                "cron_expression": "0 21 * * *",
-                "config": {
-                    "folo_view": "articles",
-                    "folo_limit": 8,
-                    "profile": "folo-article",
-                    "score_threshold": 6.0,
-                    "max_items": 6,
-                    "enable_enrichment": True,
-                },
+            "fetch_config": {
+                "folo_view": "articles",
+                "folo_limit": 8,
             },
-        },
-        {
-            "id": "daily-digest-pool",
-            "name": "每日综合资讯池",
-            "category": "news",
-            "description": "汇总池内所有图文资讯（Folo/语鲸/知乎/RSS），三层跨源去重 + 统一评分精选（多媒体另算）",
-            "tags": ["pool", "综合池", "聚合", "digest", "news", "ai", "科技", "去重"],
-            "subscription": {
-                "name": "每日综合资讯池",
-                "type": "digest_pool",
-                "ai_style": "detailed",
-                "notification_method": "telegram",
-                "cron_expression": "0 8 * * *",
-                "config": {
-                    "pool_id": "default",
-                    "profile": "folo-article",
-                    "score_threshold": 6.0,
-                    "max_items": 15,
-                    "default_source_limit": 5,
-                    "dedup_seen": True,
-                    "topic_dedup": True,
-                    "enable_scoring": True,
-                    "enable_enrichment": True,
-                    "enrich_top_n": 6,
-                },
-            },
+            "fetch_cron": "50 7 * * *",
         },
         {
             "id": "folo-podcast-en",
             "name": "Folo 英文播客精听",
+            "provider": "folo",
             "category": "podcast",
-            "description": "Folo 音频视图自动 GPU 转写 + 中文双语摘要 + 重点词汇表",
+            "description": "Folo 音频视图自动 GPU 转写 + 中文全文翻译 + 重点词汇表",
             "tags": ["folo", "podcast", "播客", "音频", "英语", "英文", "听力"],
-            "subscription": {
-                "name": "Folo 英文播客精听",
-                "type": "folo",
-                "ai_style": "normal",
-                "notification_method": "telegram",
-                "cron_expression": "0 8 * * *",
-                "config": {
-                    "folo_view": "audios",
-                    "folo_limit": 1,
-                },
+            "fetch_config": {
+                "folo_view": "audios",
+                "folo_limit": 1,
             },
+            "fetch_cron": "50 7 * * *",
         },
     ]
 
 
 def list_presets() -> List[Dict[str, Any]]:
-    """Return all built-in curated presets."""
+    """Return all built-in curated v2 Source presets."""
     return copy.deepcopy(_build_presets())
 
 
@@ -246,7 +157,6 @@ def match_presets(interests: str, limit: int = 5) -> List[Dict[str, Any]]:
     if not q:
         return copy.deepcopy(all_presets[:limit])
 
-    # Expand user query terms via bidirectional TAG_ALIASES
     expanded_terms: set[str] = set()
     for term, group in _ALIAS_MAP.items():
         if _term_in_query(term, q):
@@ -278,32 +188,3 @@ def match_presets(interests: str, limit: int = 5) -> List[Dict[str, Any]]:
 
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return [item for _, _, item in scored[:limit]]
-
-
-def build_subscription_body_from_preset(
-    preset_id: str,
-    *,
-    name: Optional[str] = None,
-    cron_expression: Optional[str] = None,
-    ai_style: Optional[str] = None,
-    notification_method: Optional[str] = None,
-    config_overrides: Optional[Dict[str, Any]] = None,
-) -> Optional[Dict[str, Any]]:
-    """Produce a SubscriptionCreate-compatible dict from a preset with optional overrides."""
-    preset = get_preset(preset_id)
-    if not preset:
-        return None
-    body = copy.deepcopy(preset["subscription"])
-    if name:
-        body["name"] = name.strip()[:100]
-    if cron_expression is not None:
-        body["cron_expression"] = cron_expression or None
-    if ai_style:
-        body["ai_style"] = ai_style
-    if notification_method:
-        body["notification_method"] = notification_method
-    if config_overrides:
-        cfg = dict(body.get("config") or {})
-        cfg.update(config_overrides)
-        body["config"] = cfg
-    return body

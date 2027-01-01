@@ -221,6 +221,7 @@ class DigestRulesListResponse(BaseModel):
 
 class DigestTriggerRequest(BaseModel):
     fetch_first: bool = True
+    async_mode: bool = True
 
 
 class DigestRunResponse(BaseModel):
@@ -277,6 +278,26 @@ class RAGv2StatsResponse(BaseModel):
     indexed_items: int
     embedding_model: str
     embedding_dim: int
+
+
+# ==================== Async Tasks ====================
+
+class AsyncTaskResponse(BaseModel):
+    task_id: str
+    kind: str
+    target_id: Optional[str] = None
+    target_name: str
+    status: Literal["running", "succeeded", "failed"]
+    created_at: str
+    started_at: str
+    finished_at: Optional[str] = None
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+class AsyncTasksListResponse(BaseModel):
+    total: int
+    items: List[AsyncTaskResponse]
 
 
 # ==================== Health v2 ====================

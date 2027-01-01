@@ -904,18 +904,70 @@ class AIService:
             prompt = AUDIO_FULL_TRANSLATION_PROMPT["prompt"].format(
                 transcription=sampled
             )
+            max_tokens = 4096 if settings.ENRICH_BASE_URL else AUDIO_FULL_TRANSLATION_PROMPT["max_tokens"]
             result = await self.call_openai_api(
                 prompt,
-                AUDIO_FULL_TRANSLATION_PROMPT["max_tokens"],
+                max_tokens,
                 AUDIO_FULL_TRANSLATION_PROMPT["temperature"],
+                tier="enrich",
             )
             content = (result.get("content") or "").strip()
             content = _strip_markdown(content)
             if result.get("success") and content:
                 return {"success": True, "content": content}
-            return {"success": False, "error": "LLM返回为空"}
+            return {"success": False, "error": result.get("error") or "LLM返回为空"}
         except Exception as e:
             logger.error(f"生成全文翻译失败: {e}")
+            return {"success": False, "error": str(e)}
+
+    async def generate_podcast_study_notes(
+        self, transcription: str, title: str = ""
+    ) -> Dict[str, Any]:
+        """Generate structured Chinese summary + vocabulary list [{term, meaning}] via enrich tier."""
+        from pydantic import BaseModel as _PydanticBaseModel, Field as _PydanticField
+
+        class _VocabItem(_PydanticBaseModel):
+            term: str
+            meaning: str
+
+        class _PodcastNotes(_PydanticBaseModel):
+            summary: str = ""
+            vocabulary: List[_VocabItem] = _PydanticField(default_factory=list)
+
+        try:
+            budget = settings.ENRICH_MAX_CONTEXT_CHARS if settings.ENRICH_BASE_URL else 8000
+            sampled = select_content(transcription, budget, sampling="head-middle-tail")
+            prompt = (
+                f"节目名称：{title or '英文播客'}\n\n"
+                "请基于以下英文播客转写文本，输出严格 JSON：\n"
+                "1. summary：300-500字中文内容摘要，清晰提炼核心议题、关键观点与背景。\n"
+                "2. vocabulary：精选 10-15 个节目中出现的高价值英文词汇、短语或地道表达，"
+                '每项包含 "term"（英文原词/短语）和 "meaning"（中文释义 + 简短节目语境说明）。\n\n'
+                '严格返回 JSON 格式：{"summary": "...", "vocabulary": [{"term": "...", "meaning": "..."}]}\n\n'
+                f"转写文本：\n{sampled}"
+            )
+            parsed, err = await self.complete_json(
+                prompt,
+                _PodcastNotes,
+                system_prompt="你是专业英语播客精听编辑，只输出合法 JSON。",
+                tier="enrich",
+                max_tokens=2048,
+                temperature=0.3,
+            )
+            if parsed is not None:
+                vocab_list = [
+                    {"term": v.term.strip(), "meaning": v.meaning.strip()}
+                    for v in parsed.vocabulary
+                    if v.term.strip() and v.meaning.strip()
+                ]
+                return {
+                    "success": True,
+                    "summary": _strip_markdown(parsed.summary or "").strip(),
+                    "vocabulary": vocab_list,
+                }
+            return {"success": False, "error": err or "解析播客词汇表失败"}
+        except Exception as e:
+            logger.error(f"生成播客摘要与词汇表失败: {e}")
             return {"success": False, "error": str(e)}
 
     @staticmethod

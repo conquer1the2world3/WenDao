@@ -28,8 +28,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if not request.url.path.startswith("/api/v1/"):
             return await call_next(request)
 
-        # 健康检查不限流
-        if request.url.path.startswith("/api/v1/health/"):
+        # 健康检查与异步任务状态轮询不限流
+        if request.url.path.startswith("/api/v1/health/") or request.url.path.startswith("/api/v1/tasks"):
             return await call_next(request)
 
         client_ip = request.client.host if request.client else "unknown"

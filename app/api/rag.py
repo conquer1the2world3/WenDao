@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import api_error, require_api_key
 from app.core.database import get_db
-from app.schemas.v2 import RAGv2QueryRequest, RAGv2QueryResponse, RAGv2StatsResponse
+from app.core.task_manager import task_manager
+from app.schemas.v2 import (
+    AsyncTaskResponse,
+    RAGv2QueryRequest,
+    RAGv2QueryResponse,
+    RAGv2StatsResponse,
+)
 from app.services.rag_service import rag_service
 
 logger = logging.getLogger(__name__)
@@ -53,9 +59,27 @@ async def rag_stats(
 
 @router.post("/backfill")
 async def rag_backfill(
-    limit: int = 50,
+    response: Response,
+    limit: int = Query(default=50, ge=1, le=500),
+    async_mode: bool = Query(default=True),
     _=Depends(require_api_key),
 ):
     """Backfill embeddings for recent unindexed Items."""
-    indexed = await rag_service.backfill_missing_embeddings(limit=max(1, min(limit, 500)))
+    capped = max(1, min(limit, 500))
+    if async_mode:
+        async def _run_backfill() -> dict:
+            indexed = await rag_service.backfill_missing_embeddings(limit=capped)
+            return {"success": True, "indexed": indexed}
+
+        snap = await task_manager.submit(
+            kind="rag_backfill",
+            target_id="rag_backfill",
+            target_name="向量索引补全",
+            dedup_key="rag_backfill",
+            runner=_run_backfill,
+        )
+        response.status_code = status.HTTP_202_ACCEPTED
+        return AsyncTaskResponse(**snap)
+
+    indexed = await rag_service.backfill_missing_embeddings(limit=capped)
     return {"success": True, "indexed": indexed}

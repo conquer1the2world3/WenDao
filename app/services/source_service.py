@@ -21,6 +21,7 @@ from app.models.v2 import (
     ProviderType,
     Source,
 )
+from app.services.ai_service import AIService
 from app.services.audio_transcription import AudioTranscriptionService
 from app.services.content_fetcher import (
     ContentFetcher,
@@ -37,6 +38,7 @@ logger = logging.getLogger(__name__)
 
 _content_fetcher = ContentFetcher()
 _audio_service = AudioTranscriptionService()
+_ai_service = AIService()
 
 
 def _parse_datetime(value: Any) -> Optional[datetime]:
@@ -107,7 +109,11 @@ def _extract_external_id(raw_item: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-async def _fetch_raw_items_for_source(source: Source) -> List[Dict[str, Any]]:
+async def _fetch_raw_items_for_source(
+    source: Source,
+    *,
+    session: Optional[AsyncSession] = None,
+) -> List[Dict[str, Any]]:
     """Dispatch to the appropriate upstream fetcher based on source.provider."""
     provider = (source.provider or "").lower()
     cfg = dict(source.fetch_config or {})
@@ -157,11 +163,23 @@ async def _fetch_raw_items_for_source(source: Source) -> List[Dict[str, Any]]:
         if not res.get("success"):
             raise RuntimeError(res.get("error") or f"Folo({view}) 抓取失败")
         items = list(res.get("items") or [])
-        # For podcast/audio items, transcribe audio when audio_url is present
+        # For podcast/audio items, reuse existing transcription if already in DB; otherwise transcribe
         if source.category == ContentCategory.PODCAST.value or view in ("audios", "4"):
             for it in items:
                 audio_url = it.get("audio_url")
                 if audio_url and not it.get("transcription"):
+                    existing_trans = None
+                    if session is not None:
+                        canon = compute_canonical_url(it, source)
+                        existing_row = (
+                            await session.execute(select(Item).where(Item.canonical_url == canon))
+                        ).scalar_one_or_none()
+                        if existing_row and isinstance(existing_row.audio_meta, dict):
+                            existing_trans = existing_row.audio_meta.get("transcription")
+                    if existing_trans:
+                        it["transcription"] = existing_trans
+                        logger.info(f"复用已有音频转写，跳过重复 Whisper ({it.get('title', '')[:40]})")
+                        continue
                     try:
                         transcript = await _audio_service.transcribe_from_url(audio_url)
                         it["transcription"] = transcript
@@ -381,6 +399,39 @@ async def ingest_raw_items(
     return inserted, merged, touched
 
 
+async def enrich_podcast_item(item: Item) -> bool:
+    """Populate full_translation, structured vocabulary, and Chinese summary for a transcribed podcast Item."""
+    am = dict(item.audio_meta or {})
+    transcript = str(am.get("transcription") or "").strip()
+    if not transcript:
+        return False
+
+    updated = False
+    if not (am.get("full_translation") or "").strip():
+        trans_res = await _ai_service.generate_full_transcription_translation(transcript)
+        if trans_res.get("success") and trans_res.get("content"):
+            am["full_translation"] = trans_res["content"]
+            updated = True
+        else:
+            logger.warning(f"播客全文翻译失败 ({item.title[:40]}): {trans_res.get('error')}")
+
+    if not am.get("vocabulary"):
+        notes_res = await _ai_service.generate_podcast_study_notes(transcript, title=item.title)
+        if notes_res.get("success"):
+            if notes_res.get("vocabulary"):
+                am["vocabulary"] = notes_res["vocabulary"]
+                updated = True
+            if notes_res.get("summary"):
+                item.summary = notes_res["summary"]
+                updated = True
+        else:
+            logger.warning(f"播客词汇表生成失败 ({item.title[:40]}): {notes_res.get('error')}")
+
+    if updated:
+        item.audio_meta = am
+    return updated
+
+
 async def fetch_and_ingest_source(
     session: AsyncSession,
     source: Source,
@@ -390,9 +441,13 @@ async def fetch_and_ingest_source(
     now = datetime.now(timezone.utc)
     source_id = source.id
     source_name = source.name
+    source_category = source.category
     try:
-        raw_items = await _fetch_raw_items_for_source(source)
-        inserted, merged, _ = await ingest_raw_items(session, source, raw_items)
+        raw_items = await _fetch_raw_items_for_source(source, session=session)
+        inserted, merged, touched = await ingest_raw_items(session, source, raw_items)
+        if source_category == ContentCategory.PODCAST.value:
+            for it in touched:
+                await enrich_podcast_item(it)
         source.last_fetched_at = now
         source.last_status = "ok"
         source.last_error = None
@@ -443,7 +498,12 @@ def source_to_dict(source: Source) -> Dict[str, Any]:
     }
 
 
-def item_to_dict(item: Item, *, include_detail: bool = False) -> Dict[str, Any]:
+def item_to_dict(
+    item: Item,
+    *,
+    include_detail: bool = False,
+    public_base_url: Optional[str] = None,
+) -> Dict[str, Any]:
     sources_list = [
         {
             "source_id": str(link.source_id) if link.source_id else None,
@@ -453,13 +513,22 @@ def item_to_dict(item: Item, *, include_detail: bool = False) -> Dict[str, Any]:
         for link in (item.source_links or [])
     ]
     # List view omits heavy transcription/full_translation from audio_meta
-    audio_meta = item.audio_meta
-    if not include_detail and isinstance(audio_meta, dict):
-        audio_meta = {
-            k: v
-            for k, v in audio_meta.items()
-            if k not in ("transcription", "full_translation")
-        }
+    audio_meta: Optional[Dict[str, Any]] = None
+    if isinstance(item.audio_meta, dict):
+        audio_meta = dict(item.audio_meta)
+        orig_audio = str(audio_meta.get("audio_url") or "").strip()
+        if orig_audio:
+            proxy_path = f"/api/v1/items/{item.id}/audio"
+            proxy_url = f"{public_base_url.rstrip('/')}{proxy_path}" if public_base_url else proxy_path
+            audio_meta["source_audio_url"] = orig_audio
+            audio_meta["proxy_url"] = proxy_url
+            audio_meta["audio_url"] = proxy_url
+        if not include_detail:
+            audio_meta = {
+                k: v
+                for k, v in audio_meta.items()
+                if k not in ("transcription", "full_translation")
+            }
 
     base: Dict[str, Any] = {
         "id": str(item.id),

@@ -8,12 +8,23 @@ from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi.responses import StreamingResponse
+import httpx
 from sqlalchemy import and_, case, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import api_error, require_api_key
+from app.core.config import settings
 from app.core.database import get_db
+from app.core.url_security import (
+    DEFAULT_MAX_REDIRECTS,
+    UnsafeURLError,
+    get_allowed_private_hosts,
+    is_redirect_status,
+    resolve_redirect_url,
+    validate_public_http_url,
+)
 from app.models.v2 import ContentCategory, Item, ItemSource, ItemStatus, Source
 from app.schemas.v2 import (
     BatchReadRequest,
@@ -30,6 +41,14 @@ from app.services.source_service import item_to_dict
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+def _public_base_url(request: Request) -> str:
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    proto = proto.split(",")[0].strip()
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    host = host.split(",")[0].strip()
+    return f"{proto}://{host}" if host else ""
 
 
 @router.get("/stats", response_model=ItemsStatsResponse)
@@ -102,6 +121,7 @@ async def get_items_stats(
 @router.get("/", response_model=ItemsPageResponse)
 @router.get("", response_model=ItemsPageResponse, include_in_schema=False)
 async def list_items(
+    request: Request,
     category: Optional[str] = Query(default=None),
     source_id: Optional[UUID] = Query(default=None),
     status_filter: Optional[str] = Query(default=None, alias="status"),
@@ -183,11 +203,12 @@ async def list_items(
         )
     ).scalars().unique().all()
 
+    base_url = _public_base_url(request)
     return ItemsPageResponse(
         total=total,
         page=page,
         page_size=page_size,
-        items=[FeedItemResponse(**item_to_dict(it, include_detail=False)) for it in rows],
+        items=[FeedItemResponse(**item_to_dict(it, include_detail=False, public_base_url=base_url)) for it in rows],
     )
 
 
@@ -219,9 +240,95 @@ async def batch_mark_read(
     return BatchReadResponse(updated=int(res.rowcount or 0))
 
 
+@router.api_route("/{item_id}/audio", methods=["GET", "HEAD"])
+async def stream_item_audio(
+    item_id: UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Stream podcast audio through backend proxy with Range support (avoids HTTPS Mixed Content & geo-blocks)."""
+    item = await db.get(Item, item_id)
+    if item is None:
+        raise api_error(status.HTTP_404_NOT_FOUND, code="ITEM_NOT_FOUND", detail="内容条目不存在")
+    am = item.audio_meta if isinstance(item.audio_meta, dict) else {}
+    raw_url = str(am.get("source_audio_url") or am.get("audio_url") or "").strip()
+    if not raw_url or not raw_url.startswith(("http://", "https://")):
+        raise api_error(status.HTTP_404_NOT_FOUND, code="AUDIO_NOT_FOUND", detail="该条目无音频地址")
+
+    allowed_hosts = get_allowed_private_hosts(settings)
+    use_proxy = bool(settings.PROXY_URL)
+    proxies = {"http://": settings.PROXY_URL, "https://": settings.PROXY_URL} if settings.PROXY_URL else None
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    range_header = request.headers.get("range")
+    if range_header:
+        req_headers["Range"] = range_header
+
+    client = httpx.AsyncClient(proxies=proxies, timeout=httpx.Timeout(30.0, read=120.0))
+    try:
+        current_url = raw_url
+        upstream_resp = None
+        for hop in range(DEFAULT_MAX_REDIRECTS + 1):
+            await validate_public_http_url(
+                current_url, allow_private_hosts=allowed_hosts, via_proxy=use_proxy
+            )
+            req = client.build_request("GET", current_url, headers=req_headers)
+            resp = await client.send(req, stream=True)
+            loc = resp.headers.get("location") or resp.headers.get("Location")
+            if is_redirect_status(resp.status_code) and loc:
+                await resp.aclose()
+                if hop == DEFAULT_MAX_REDIRECTS:
+                    await client.aclose()
+                    raise api_error(status.HTTP_502_BAD_GATEWAY, code="AUDIO_REDIRECT_LIMIT", detail="音频重定向次数过多")
+                current_url = resolve_redirect_url(current_url, loc)
+                continue
+            upstream_resp = resp
+            break
+
+        if upstream_resp is None or upstream_resp.status_code not in (200, 206):
+            code = upstream_resp.status_code if upstream_resp is not None else 502
+            if upstream_resp is not None:
+                await upstream_resp.aclose()
+            await client.aclose()
+            raise api_error(status.HTTP_502_BAD_GATEWAY, code="AUDIO_UPSTREAM_ERROR", detail=f"上游音频返回 HTTP {code}")
+
+        resp_headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "public, max-age=3600",
+        }
+        for h in ("content-length", "content-range", "etag", "last-modified"):
+            v = upstream_resp.headers.get(h)
+            if v:
+                resp_headers[h.title()] = v
+        media_type = upstream_resp.headers.get("content-type") or "audio/mpeg"
+
+        async def _iter_chunks():
+            try:
+                async for chunk in upstream_resp.aiter_bytes(65536):
+                    yield chunk
+            finally:
+                await upstream_resp.aclose()
+                await client.aclose()
+
+        return StreamingResponse(
+            _iter_chunks(),
+            status_code=upstream_resp.status_code,
+            media_type=media_type,
+            headers=resp_headers,
+        )
+    except UnsafeURLError as exc:
+        await client.aclose()
+        raise api_error(status.HTTP_400_BAD_REQUEST, code="UNSAFE_AUDIO_URL", detail=str(exc))
+    except Exception:
+        await client.aclose()
+        raise
+
+
 @router.get("/{item_id}", response_model=FeedItemDetailResponse)
 async def get_item_detail(
     item_id: UUID,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     _=Depends(require_api_key),
 ):
@@ -229,13 +336,14 @@ async def get_item_detail(
     item = await db.get(Item, item_id)
     if item is None:
         raise api_error(status.HTTP_404_NOT_FOUND, code="ITEM_NOT_FOUND", detail="内容条目不存在")
-    return FeedItemDetailResponse(**item_to_dict(item, include_detail=True))
+    return FeedItemDetailResponse(**item_to_dict(item, include_detail=True, public_base_url=_public_base_url(request)))
 
 
 @router.patch("/{item_id}", response_model=FeedItemResponse)
 async def patch_item(
     item_id: UUID,
     body: ItemPatchRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
     _=Depends(require_api_key),
 ):
@@ -264,4 +372,4 @@ async def patch_item(
                 mark_folo_read([str(folo_eid)], token=extra.get("folo_token") or None)
             )
 
-    return FeedItemResponse(**item_to_dict(item, include_detail=False))
+    return FeedItemResponse(**item_to_dict(item, include_detail=False, public_base_url=_public_base_url(request)))

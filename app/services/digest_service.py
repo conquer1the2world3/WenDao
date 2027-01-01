@@ -24,7 +24,7 @@ from app.services.dedup_service import (
 from app.services.notification_service import NotificationService
 from app.services.profile_registry import profile_registry
 from app.services.rag_service import rag_service
-from app.services.source_service import fetch_and_ingest_source
+from app.services.source_service import enrich_podcast_item, fetch_and_ingest_source
 
 logger = logging.getLogger(__name__)
 
@@ -209,15 +209,9 @@ class DigestService:
             selected_dicts = pipeline_items[: (rule.max_items or 2)]
             passed_dicts = pipeline_items[len(selected_dicts) :]
             for it_d in selected_dicts:
-                transcript = it_d.get("transcription") or ""
-                if transcript:
-                    trans_res = await self.ai_service.generate_full_transcription_translation(transcript)
-                    if trans_res.get("success"):
-                        orm_item = item_by_id.get(it_d["item_id"])
-                        if orm_item is not None:
-                            am = dict(orm_item.audio_meta or {})
-                            am["full_translation"] = trans_res["content"]
-                            orm_item.audio_meta = am
+                orm_item = item_by_id.get(it_d["item_id"])
+                if orm_item is not None:
+                    await enrich_podcast_item(orm_item)
             ai_ctx = {
                 "type": "folo",
                 "data": {

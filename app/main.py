@@ -8,12 +8,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.api import auth, digests, health, items, lingowhale, rag, runs, sources, webhooks
+from app.api import auth, digests, health, items, lingowhale, rag, runs, sources, tasks, webhooks
 from app.core.config import settings
 from app.core.database import close_db, init_db
 from app.core.rate_limiter import RateLimitMiddleware
 from app.core.redis_client import redis_client
 from app.core.scheduler import scheduler
+from app.core.task_manager import task_manager
 from app.services.rag_service import rag_service
 from app.services.telegram_polling import TelegramPolling
 
@@ -60,6 +61,7 @@ async def lifespan(app: FastAPI):
             pass
     await telegram_polling.stop()
     logger.info("Telegram 轮询服务已停止")
+    await task_manager.shutdown()
     scheduler.shutdown()
     await redis_client.disconnect()
     await close_db()
@@ -104,6 +106,7 @@ app.add_middleware(RateLimitMiddleware, max_requests=60, window_seconds=60)
 
 # WenDao v2.0 Core Routes (legacy /api/v1/subscriptions and /api/v1/history removed)
 app.include_router(auth.router, prefix="/api/v1/auth", tags=["认证"])
+app.include_router(tasks.router, prefix="/api/v1/tasks", tags=["异步任务"])
 app.include_router(sources.router, prefix="/api/v1/sources", tags=["信息源管理"])
 app.include_router(items.router, prefix="/api/v1/items", tags=["信息流内容"])
 app.include_router(digests.router, prefix="/api/v1/digests", tags=["分类推送与历史"])

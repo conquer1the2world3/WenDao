@@ -191,8 +191,9 @@ def build_mcp_server(service: Optional[SubscriptionMcpService] = None):
 
     @mcp.tool(
         description=(
-            "List pushed digest history items. Optionally filter by `subscription_query` "
-            "(ID, prefix, or name) and/or `source`."
+            "List pushed digest run history (v2.0: /digests/runs, replaces old /history). "
+            "Filter by `category` (news/article/podcast/reminder) or `subscription_query` (source name/ID). "
+            "`source` is an optional secondary filter."
         )
     )
     async def get_history(
@@ -200,29 +201,40 @@ def build_mcp_server(service: Optional[SubscriptionMcpService] = None):
         page_size: int = 10,
         subscription_query: str = "",
         source: str = "",
+        category: str = "",
     ) -> Dict[str, Any]:
         return await svc.get_history(
             page=page,
             page_size=page_size,
             subscription_query=subscription_query,
             source=source,
+            category=category,
         )
 
-    @mcp.tool(description="Fetch a single history entry's full summary and Telegraph URL by `history_id`.")
+    @mcp.tool(description="Fetch a single digest run's full summary and Telegraph URL by run_id (v2.0: /digests/runs/{id}).")
     async def get_history_detail(history_id: str) -> Dict[str, Any]:
         return await svc.get_history_detail(history_id=history_id)
 
     @mcp.tool(
         description=(
-            "Semantic RAG query over past pushed digests. Returns AI answer, cited sources, and tokens_used."
+            "Semantic RAG query over pushed content (v2.0: POST /rag/query, pgvector + pg_trgm). "
+            "Returns AI answer, cited sources, and tokens_used. Optional `category` and `days` narrow the window."
         )
     )
     async def rag_query(
         question: str,
         top_k: int = 5,
         score_threshold: float = 0.55,
+        category: Optional[str] = None,
+        days: Optional[int] = None,
     ) -> Dict[str, Any]:
-        return await svc.rag_query(question=question, top_k=top_k, score_threshold=score_threshold)
+        return await svc.rag_query(
+            question=question,
+            top_k=top_k,
+            score_threshold=score_threshold,
+            category=category,
+            days=days,
+        )
 
     @mcp.tool(
         description=(
@@ -251,13 +263,104 @@ def build_mcp_server(service: Optional[SubscriptionMcpService] = None):
     async def get_run_stage(run_id: str, stage: str = "") -> Dict[str, Any]:
         return await svc.get_run_stage(run_id=run_id, stage=stage)
 
+    @mcp.tool(
+        description=(
+            "List v2.0 category digest rules (news/article/podcast/reminder), including scoring, "
+            "rubric, enrichment, style, and cron settings."
+        )
+    )
+    async def list_digest_rules(
+        category: Optional[str] = None,
+        enabled: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return await svc.list_digest_rules(category=category, enabled=enabled)
+
+    @mcp.tool(
+        description=(
+            "Update a v2.0 digest rule (identified by UUID, category like 'news'/'article'/'podcast', or name). "
+            "Controls cron_expression, ai_style, profile, score_threshold, max_items, topic_dedup, "
+            "enable_enrichment, enrich_top_n, scoring_rubric, and enabled."
+        )
+    )
+    async def update_digest_rule(
+        query: str,
+        cron_expression: Optional[str] = None,
+        ai_style: Optional[str] = None,
+        profile: Optional[str] = None,
+        enable_scoring: Optional[bool] = None,
+        score_threshold: Optional[float] = None,
+        max_items: Optional[int] = None,
+        default_source_limit: Optional[int] = None,
+        topic_dedup: Optional[bool] = None,
+        enable_enrichment: Optional[bool] = None,
+        enrich_top_n: Optional[int] = None,
+        scoring_rubric: Optional[str] = None,
+        enabled: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        return await svc.update_digest_rule(
+            query=query,
+            cron_expression=cron_expression,
+            ai_style=ai_style,
+            profile=profile,
+            enable_scoring=enable_scoring,
+            score_threshold=score_threshold,
+            max_items=max_items,
+            default_source_limit=default_source_limit,
+            topic_dedup=topic_dedup,
+            enable_enrichment=enable_enrichment,
+            enrich_top_n=enrich_top_n,
+            scoring_rubric=scoring_rubric,
+            enabled=enabled,
+        )
+
+    @mcp.tool(
+        description=(
+            "Trigger a v2.0 category digest rule immediately (by UUID, category, or name). "
+            "Set fetch_first=True to refresh all enabled sources in that category before scoring and pushing."
+        )
+    )
+    async def trigger_digest_rule(query: str, fetch_first: bool = True) -> Dict[str, Any]:
+        return await svc.trigger_digest_rule(query=query, fetch_first=fetch_first)
+
+    @mcp.tool(
+        description=(
+            "Query items in the v2.0 PostgreSQL content pool with optional category, keyword `q`, "
+            "is_read, and is_starred filters."
+        )
+    )
+    async def list_items(
+        category: Optional[str] = None,
+        q: Optional[str] = None,
+        is_read: Optional[bool] = None,
+        is_starred: Optional[bool] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Dict[str, Any]:
+        return await svc.list_items(
+            category=category,
+            q=q,
+            is_read=is_read,
+            is_starred=is_starred,
+            page=page,
+            page_size=page_size,
+        )
+
     @mcp.tool(description="Return MCP server tool invocation counters, error counts, and latencies.")
     async def get_mcp_metrics() -> Dict[str, Any]:
         return svc.get_metrics()
 
     # ------------------------------------------------------------------
-    # Resources (4)
+    # Resources (5)
     # ------------------------------------------------------------------
+
+    @mcp.resource(
+        "sub://digest-rules",
+        name="digest-rules-snapshot",
+        description="Live snapshot of configured v2.0 category digest rules",
+        mime_type="application/json",
+    )
+    async def resource_digest_rules() -> str:
+        return _as_json(await svc.list_digest_rules())
 
     @mcp.resource(
         "sub://server/info",

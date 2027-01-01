@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Optional
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
@@ -28,49 +28,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-def _preset_to_source_spec(preset: Dict[str, Any]) -> Dict[str, Any]:
-    """Convert a curated preset entry into v2 Source preset representation."""
-    sub = preset.get("subscription") or {}
-    sub_type = str(sub.get("type") or "custom").lower()
-    cfg = dict(sub.get("config") or {})
-    if sub_type == "news" and cfg.get("source") == "zhihu_hotlist":
-        provider = "zhihu"
-    elif sub_type == "news" and cfg.get("source") == "lingowhale_daily":
-        provider = "lingowhale"
-    elif sub_type in ("folo", "lingowhale", "rss", "weather", "stock", "reminder"):
-        provider = sub_type
-    else:
-        provider = "custom"
-    category = infer_default_category(provider, cfg)
-    return {
-        "id": preset["id"],
-        "name": preset["name"],
-        "category": category,
-        "provider": provider,
-        "description": preset.get("description", ""),
-        "tags": list(preset.get("tags") or []),
-        "fetch_config": cfg,
-        "fetch_cron": sub.get("cron_expression"),
-    }
-
-
 @router.get("/presets")
 async def get_source_presets(
     q: Optional[str] = Query(default=None),
     category: Optional[str] = Query(default=None),
     _=Depends(require_api_key),
 ):
-    """Browse or search curated source presets (excluding legacy digest_pool)."""
-    raw = match_presets(q, limit=20) if (q and q.strip()) else list_presets()
-    specs: List[Dict[str, Any]] = []
-    for p in raw:
-        if (p.get("subscription") or {}).get("type") == "digest_pool":
-            continue
-        spec = _preset_to_source_spec(p)
-        if category and spec["category"] != category:
-            continue
-        specs.append(spec)
-    return {"total": len(specs), "items": specs}
+    """Browse or search curated v2 source presets."""
+    items = match_presets(q, limit=20) if (q and q.strip()) else list_presets()
+    if category:
+        items = [p for p in items if p["category"] == category]
+    return {"total": len(items), "items": items}
 
 
 @router.post("/from-preset", response_model=SourceResponse, status_code=status.HTTP_201_CREATED)
@@ -81,20 +49,19 @@ async def create_source_from_preset(
 ):
     """Create a Source from a built-in curated preset."""
     preset = get_preset(body.preset_id)
-    if not preset or (preset.get("subscription") or {}).get("type") == "digest_pool":
+    if not preset:
         raise api_error(status.HTTP_404_NOT_FOUND, code="PRESET_NOT_FOUND", detail="预设信息源不存在")
 
-    spec = _preset_to_source_spec(preset)
-    cfg = dict(spec["fetch_config"])
+    cfg = dict(preset["fetch_config"])
     if body.fetch_config_overrides:
         cfg.update(body.fetch_config_overrides)
 
     src = Source(
-        name=(body.name or spec["name"]).strip()[:200],
-        provider=spec["provider"],
-        category=body.category.value if body.category else spec["category"],
+        name=(body.name or preset["name"]).strip()[:200],
+        provider=preset["provider"],
+        category=body.category.value if body.category else preset["category"],
         fetch_config=cfg,
-        fetch_cron=body.fetch_cron if body.fetch_cron is not None else spec["fetch_cron"],
+        fetch_cron=body.fetch_cron if body.fetch_cron is not None else preset["fetch_cron"],
         enabled=True,
     )
     db.add(src)
@@ -207,7 +174,6 @@ async def delete_source(
 
     deleted_items_count = 0
     if delete_items:
-        # Delete items that are exclusively linked to this source
         exclusive_ids_subq = (
             select(ItemSource.item_id)
             .group_by(ItemSource.item_id)
